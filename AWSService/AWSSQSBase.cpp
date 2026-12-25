@@ -2,6 +2,7 @@
 #include "ThreadWorker.h"
 
 #include <format>
+#include <utility>
 
 using namespace Thread;
 
@@ -120,6 +121,7 @@ namespace AWSService
 		request.SetVisibilityTimeout(visibility_timeout);
 		request.SetMaxNumberOfMessages(max_number_of_messages);
 
+		unfinished_receipts_.clear();
 		auto outcome = sqs_client_.ReceiveMessage(request);
 		if (!outcome.IsSuccess())
 		{
@@ -130,6 +132,12 @@ namespace AWSService
 		if (messages.empty())
 		{
 			return true;
+		}
+
+		receipts_expire_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(visibility_timeout);
+		for (const auto& message : messages)
+		{
+			unfinished_receipts_.push_back(message.GetReceiptHandle());
 		}
 
 		for (const auto& message : messages)
@@ -165,9 +173,36 @@ namespace AWSService
 			{
 				return std::unexpected(std::string(delete_response.GetError().GetMessage().c_str()));
 			}
+			unfinished_receipts_.erase(unfinished_receipts_.begin());
 		}
 
 		return false;
+	}
+
+	auto AWSSQSBase::release_unfinished_messages(const Aws::String& queue_url) -> std::expected<void, std::string>
+	{
+		const auto receipts = std::exchange(unfinished_receipts_, {});
+		for (const auto& receipt : receipts)
+		{
+			// Once the timeout has passed, another consumer may already be processing the message.
+			if (std::chrono::steady_clock::now() >= receipts_expire_at_)
+			{
+				break;
+			}
+
+			Aws::SQS::Model::ChangeMessageVisibilityRequest request;
+			request.SetQueueUrl(queue_url);
+			request.SetReceiptHandle(receipt);
+			request.SetVisibilityTimeout(0);
+
+			auto outcome = sqs_client_.ChangeMessageVisibility(request);
+			if (!outcome.IsSuccess())
+			{
+				return std::unexpected(std::format("Failed to release message: {}", outcome.GetError().GetMessage().c_str()));
+			}
+		}
+
+		return {};
 	}
 
 	auto AWSSQSBase::basic_receive_message(const Aws::String& queue_url, int wait_time_seconds, int visibility_timeout, int max_number_of_messages)

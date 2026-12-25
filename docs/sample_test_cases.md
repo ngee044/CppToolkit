@@ -362,6 +362,17 @@ CppToolkit 프레임워크 코드 변경 시, 아래 테스트 케이스를 통�
 | 기대 결과 | `Aws::InitAPI` → 데모 → `Aws::ShutdownAPI` → Logger 정리 순서로 종료된다 |
 | 확인 포인트 | `AWSServiceSample completed.` 로그 출력, 프로세스 종료 코드 0, 크래시/hang 없음 |
 
+### TC-7.7: 종료할 때 처리하지 못한 메시지 반환 (FIFO)
+
+| 항목 | 내용 |
+|------|------|
+| 사전 조건 | LocalStack 실행(`sqs`) + FIFO 큐 생성(아래 환경 구성 참고) |
+| 실행 | 공통 인자 `--mode sqs --endpoint http://localhost:4566 --access_key test --secret_key test --queue_url http://localhost:4566/000000000000/demo.fifo --message_group_id demo`로 두 번 이어서 실행한다. 1) `--message first --interrupt_handler true --consume_seconds 2` 2) `--message second --consume_seconds 5` |
+| 기대 결과 | 첫 실행이 처리하지 못한 채 종료하면서 메시지를 되돌려, 두 번째 실행이 가시성 시간(30초)을 기다리지 않고 바로 받는다 |
+| 확인 포인트 | 두 번째 실행에서 `[consumer] received: first`, `[consumer] received: second`가 순서대로 출력된다 |
+
+> 실제 AWS에서는 `sqs:ChangeMessageVisibility` 권한이 필요하다. 권한이 없으면 되돌리지 못한 메시지는 가시성 시간이 지난 뒤 다시 수신된다.
+
 ---
 
 ## 8. RedisSample
@@ -524,6 +535,10 @@ docker run -d --name localstack-test \
 # SQS 큐 생성 (TC-7.2용). 계정 ID는 LocalStack 기본값 000000000000
 aws --endpoint-url=http://localhost:4566 --region us-east-1 \
   sqs create-queue --queue-name demo-queue
+
+# FIFO 큐 생성 (TC-7.7용)
+aws --endpoint-url=http://localhost:4566 --region us-east-1 \
+  sqs create-queue --queue-name demo.fifo --attributes FifoQueue=true,ContentBasedDeduplication=true
 ```
 
 > LocalStack에서는 자격증명이 검증되지 않으므로 `--access_key test --secret_key test`처럼 임의 값을 넘기면 된다. S3 커스텀 엔드포인트는 path-style 주소가 필요하며, 샘플/`AWSS3Client`가 이를 자동 처리한다.
