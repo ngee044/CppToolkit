@@ -121,7 +121,7 @@ namespace AWSService
 		request.SetVisibilityTimeout(visibility_timeout);
 		request.SetMaxNumberOfMessages(max_number_of_messages);
 
-		unfinished_receipts_.clear();
+		std::erase_if(unfinished_receipts_, [now = std::chrono::steady_clock::now()](const auto& receipt) { return receipt.second <= now; });
 		auto outcome = sqs_client_.ReceiveMessage(request);
 		if (!outcome.IsSuccess())
 		{
@@ -134,10 +134,10 @@ namespace AWSService
 			return true;
 		}
 
-		receipts_expire_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(visibility_timeout);
+		const auto visible_at = std::chrono::steady_clock::now() + std::chrono::seconds(visibility_timeout);
 		for (const auto& message : messages)
 		{
-			unfinished_receipts_.push_back(message.GetReceiptHandle());
+			unfinished_receipts_.emplace_back(message.GetReceiptHandle(), visible_at);
 		}
 
 		for (const auto& message : messages)
@@ -173,7 +173,7 @@ namespace AWSService
 			{
 				return std::unexpected(std::string(delete_response.GetError().GetMessage().c_str()));
 			}
-			unfinished_receipts_.erase(unfinished_receipts_.begin());
+			std::erase_if(unfinished_receipts_, [&message](const auto& receipt) { return receipt.first == message.GetReceiptHandle(); });
 		}
 
 		return false;
@@ -182,17 +182,17 @@ namespace AWSService
 	auto AWSSQSBase::release_unfinished_messages(const Aws::String& queue_url) -> std::expected<void, std::string>
 	{
 		const auto receipts = std::exchange(unfinished_receipts_, {});
-		for (const auto& receipt : receipts)
+		for (const auto& [receipt_handle, visible_at] : receipts)
 		{
 			// Once the timeout has passed, another consumer may already be processing the message.
-			if (std::chrono::steady_clock::now() >= receipts_expire_at_)
+			if (std::chrono::steady_clock::now() >= visible_at)
 			{
-				break;
+				continue;
 			}
 
 			Aws::SQS::Model::ChangeMessageVisibilityRequest request;
 			request.SetQueueUrl(queue_url);
-			request.SetReceiptHandle(receipt);
+			request.SetReceiptHandle(receipt_handle);
 			request.SetVisibilityTimeout(0);
 
 			auto outcome = sqs_client_.ChangeMessageVisibility(request);

@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AWSService
@@ -60,8 +61,8 @@ namespace AWSService
 		auto receive_process_once(const Aws::String& queue_url, int wait_time_seconds, int visibility_timeout, int max_number_of_messages)
 			-> std::expected<bool, std::string>;
 
-		// Make the messages that the last receive_process_once() did not finish visible again. For a consumer that is
-		// stopping: it will not retry them, and until the visibility timeout they would block the rest of a FIFO group.
+		// Make the messages that receive_process_once() did not finish visible again. For a consumer that is stopping:
+		// it will not retry them, and until the visibility timeout they would block the rest of a FIFO group.
 		auto release_unfinished_messages(const Aws::String& queue_url) -> std::expected<void, std::string>;
 
 		auto create_thread_pool() -> std::expected<void, std::string>;
@@ -79,7 +80,7 @@ namespace AWSService
 
 		std::function<std::expected<void, std::string>(const std::string&)> handler_;
 
-		std::vector<Aws::String> unfinished_receipts_;
-		std::chrono::steady_clock::time_point receipts_expire_at_;
+		// Receipt handles of the messages received but not deleted, and when their visibility timeout ends
+		std::vector<std::pair<Aws::String, std::chrono::steady_clock::time_point>> unfinished_receipts_;
 	};
 } // namespace AWSService

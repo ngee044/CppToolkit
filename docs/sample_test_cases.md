@@ -367,8 +367,8 @@ CppToolkit 프레임워크 코드 변경 시, 아래 테스트 케이스를 통�
 | 항목 | 내용 |
 |------|------|
 | 사전 조건 | LocalStack 실행(`sqs`) + FIFO 큐 생성(아래 환경 구성 참고) |
-| 실행 | 공통 인자 `--mode sqs --endpoint http://localhost:4566 --access_key test --secret_key test --queue_url http://localhost:4566/000000000000/demo.fifo --message_group_id demo`로 두 번 이어서 실행한다. 1) `--message first --interrupt_handler true --consume_seconds 2` 2) `--message second --consume_seconds 5` |
-| 기대 결과 | 첫 실행이 처리하지 못한 채 종료하면서 메시지를 되돌려, 두 번째 실행이 가시성 시간(30초)을 기다리지 않고 바로 받는다 |
+| 실행 | 공통 인자 `--mode sqs --endpoint http://localhost:4566 --access_key test --secret_key test --queue_url http://localhost:4566/000000000000/demo.fifo --message_group_id demo`로 두 번 이어서 실행한다. 1) `--message first --fail_handler true --consume_seconds 8` 2) `--message second --consume_seconds 5` |
+| 기대 결과 | 첫 실행이 처리에 실패해 남긴 메시지를 종료하면서 되돌려, 두 번째 실행이 가시성 시간(30초)을 기다리지 않고 바로 받는다 |
 | 확인 포인트 | 두 번째 실행에서 `[consumer] received: first`, `[consumer] received: second`가 순서대로 출력된다 |
 
 > 실제 AWS에서는 `sqs:ChangeMessageVisibility` 권한이 필요하다. 권한이 없으면 되돌리지 못한 메시지는 가시성 시간이 지난 뒤 다시 수신된다.
