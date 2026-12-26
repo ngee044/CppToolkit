@@ -181,6 +181,7 @@ namespace AWSService
 
 	auto AWSSQSBase::release_unfinished_messages(const Aws::String& queue_url) -> std::expected<void, std::string>
 	{
+		std::expected<void, std::string> released;
 		const auto receipts = std::exchange(unfinished_receipts_, {});
 		for (const auto& [receipt_handle, visible_at] : receipts)
 		{
@@ -198,11 +199,16 @@ namespace AWSService
 			auto outcome = sqs_client_.ChangeMessageVisibility(request);
 			if (!outcome.IsSuccess())
 			{
-				return std::unexpected(std::format("Failed to release message: {}", outcome.GetError().GetMessage().c_str()));
+				released = std::unexpected(std::format("Failed to release message: {}", outcome.GetError().GetMessage().c_str()));
+				// Without an answer from SQS, trying the rest would only delay the stop.
+				if (outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::REQUEST_NOT_MADE)
+				{
+					break;
+				}
 			}
 		}
 
-		return {};
+		return released;
 	}
 
 	auto AWSSQSBase::basic_receive_message(const Aws::String& queue_url, int wait_time_seconds, int visibility_timeout, int max_number_of_messages)
