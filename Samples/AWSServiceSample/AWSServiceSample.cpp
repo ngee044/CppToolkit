@@ -44,6 +44,7 @@ std::string message_ = "Hello from CppToolkit AWSService sample";
 std::string message_group_id_; // required for FIFO (*.fifo) queues, leave empty for standard
 std::string message_deduplication_id_;
 int consume_seconds_ = 5;
+bool fail_handler_ = false;
 
 std::string program_folder_;
 
@@ -274,10 +275,15 @@ auto run_sqs_demo() -> void
 	consumer->sqs_url(queue_url_);
 
 	// Returning {} deletes the message; std::unexpected keeps it for redelivery.
+	// A message left unfinished when the consumer stops becomes visible to other consumers at once.
 	auto handler_registered = consumer->register_consume_handler(
 		[](const std::string& body) -> std::expected<void, std::string>
 		{
 			Logger::handle().write(LogTypes::Information, std::format("[consumer] received: {}", body));
+			if (fail_handler_)
+			{
+				return std::unexpected("failed by --fail_handler");
+			}
 			return {};
 		});
 	if (!handler_registered)
@@ -332,6 +338,12 @@ auto parse_arguments(ArgumentParser& arguments) -> void
 	if (int_target != std::nullopt)
 	{
 		consume_seconds_ = int_target.value();
+	}
+
+	auto bool_target = arguments.to_bool("--fail_handler");
+	if (bool_target != std::nullopt)
+	{
+		fail_handler_ = bool_target.value();
 	}
 
 	auto string_target = arguments.to_string("--access_key");
@@ -418,6 +430,7 @@ auto print_help_message() -> void
 	std::cout << "  --message_group_id <id>       SQS message group id (required for FIFO queues)" << std::endl;
 	std::cout << "  --message_deduplication_id <id> SQS dedup id (FIFO without content-based dedup)" << std::endl;
 	std::cout << "  --consume_seconds <n>         Seconds to consume before stopping (default: 5)" << std::endl;
+	std::cout << "  --fail_handler <bool>         Fail every received message instead of deleting it (default: false)" << std::endl;
 	std::cout << "  --write_console_log <level>   Console log level (default: 6 Debug/Sequence, 4 Information)" << std::endl;
 	std::cout << "  --write_file_log <level>      File log level (default: 0 None)" << std::endl;
 	std::cout << std::endl;

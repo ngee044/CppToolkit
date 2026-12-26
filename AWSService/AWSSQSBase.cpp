@@ -2,6 +2,7 @@
 #include "ThreadWorker.h"
 
 #include <format>
+#include <utility>
 
 using namespace Thread;
 
@@ -120,6 +121,7 @@ namespace AWSService
 		request.SetVisibilityTimeout(visibility_timeout);
 		request.SetMaxNumberOfMessages(max_number_of_messages);
 
+		std::erase_if(unfinished_receipts_, [now = std::chrono::steady_clock::now()](const auto& receipt) { return receipt.second <= now; });
 		auto outcome = sqs_client_.ReceiveMessage(request);
 		if (!outcome.IsSuccess())
 		{
@@ -130,6 +132,12 @@ namespace AWSService
 		if (messages.empty())
 		{
 			return true;
+		}
+
+		const auto visible_at = std::chrono::steady_clock::now() + std::chrono::seconds(visibility_timeout);
+		for (const auto& message : messages)
+		{
+			unfinished_receipts_.emplace_back(message.GetReceiptHandle(), visible_at);
 		}
 
 		for (const auto& message : messages)
@@ -165,9 +173,42 @@ namespace AWSService
 			{
 				return std::unexpected(std::string(delete_response.GetError().GetMessage().c_str()));
 			}
+			std::erase_if(unfinished_receipts_, [&message](const auto& receipt) { return receipt.first == message.GetReceiptHandle(); });
 		}
 
 		return false;
+	}
+
+	auto AWSSQSBase::release_unfinished_messages(const Aws::String& queue_url) -> std::expected<void, std::string>
+	{
+		std::expected<void, std::string> released;
+		const auto receipts = std::exchange(unfinished_receipts_, {});
+		for (const auto& [receipt_handle, visible_at] : receipts)
+		{
+			// Once the timeout has passed, another consumer may already be processing the message.
+			if (std::chrono::steady_clock::now() >= visible_at)
+			{
+				continue;
+			}
+
+			Aws::SQS::Model::ChangeMessageVisibilityRequest request;
+			request.SetQueueUrl(queue_url);
+			request.SetReceiptHandle(receipt_handle);
+			request.SetVisibilityTimeout(0);
+
+			auto outcome = sqs_client_.ChangeMessageVisibility(request);
+			if (!outcome.IsSuccess())
+			{
+				released = std::unexpected(std::format("Failed to release message: {}", outcome.GetError().GetMessage().c_str()));
+				// Without an answer from SQS, trying the rest would only delay the stop.
+				if (outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::REQUEST_NOT_MADE)
+				{
+					break;
+				}
+			}
+		}
+
+		return released;
 	}
 
 	auto AWSSQSBase::basic_receive_message(const Aws::String& queue_url, int wait_time_seconds, int visibility_timeout, int max_number_of_messages)

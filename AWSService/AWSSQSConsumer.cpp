@@ -111,7 +111,12 @@ namespace AWSService
 
 				while (is_running_.load())
 				{
+					const auto polled_at = std::chrono::steady_clock::now();
 					auto result = receive_process_once(Aws::String(sqs_url().c_str()), consume_config_.wait_time_seconds, consume_config_.visibility_timeout, max_msgs);
+					if (!is_running_.load())
+					{
+						break;
+					}
 					if (!result)
 					{
 						int d = on_error();
@@ -120,15 +125,19 @@ namespace AWSService
 					}
 					if (result.value())
 					{
-						int d = on_empty();
-						std::this_thread::sleep_for(std::chrono::milliseconds(d));
+						// A long poll has already waited for a message. Sleeping after it only delays the next one.
+						if (std::chrono::steady_clock::now() - polled_at < std::chrono::seconds(1))
+						{
+							int d = on_empty();
+							std::this_thread::sleep_for(std::chrono::milliseconds(d));
+						}
 						continue;
 					}
 
 					on_success();
 				}
 
-				return {};
+				return release_unfinished_messages(Aws::String(sqs_url().c_str()));
 			},
 			"SQS_Receive_Loop");
 
