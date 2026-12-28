@@ -26,7 +26,7 @@ namespace Thread
 
 		for (const auto& worker : thread_workers_)
 		{
-			worker->job_pool(nullptr);
+			worker->detach();
 		}
 		thread_workers_.clear();
 		job_pool_.reset();
@@ -84,14 +84,14 @@ namespace Thread
 		if (!worker->attach(job_pool_, pause_, std::move(title)))
 		{
 			thread_workers_.pop_back();
-			return std::unexpected("cannot add an active worker or a worker registered with another pool");
+			return std::unexpected("cannot add an active worker or a worker still attached to a pool");
 		}
 		if (working_)
 		{
 			if (auto result = worker->launch(false); !result)
 			{
 				thread_workers_.pop_back();
-				worker->job_pool(nullptr);
+				worker->detach();
 				return std::unexpected(std::format("cannot add worker to {}: {}", thread_title_, result.error()));
 			}
 		}
@@ -110,6 +110,7 @@ namespace Thread
 		}
 
 		std::vector<std::shared_ptr<ThreadWorker>> workers_to_stop;
+		JobPool::JobQueues::node_type discarded;
 		{
 			std::scoped_lock<std::mutex> lock(mutex_);
 
@@ -125,9 +126,11 @@ namespace Thread
 							  workers_to_stop.push_back(worker);
 							  return true;
 						  });
+			// A replacement worker can accept jobs as soon as mutex_ is released.
+			discarded = job_pool_->extract_queue(priority);
 		}
 
-		job_pool_->clear(priority);
+		JobPool::discard_queue(std::move(discarded));
 		if (workers_to_stop.empty())
 		{
 			return std::unexpected("no worker to remove");
@@ -136,7 +139,7 @@ namespace Thread
 		for (auto& worker : workers_to_stop)
 		{
 			worker->stop();
-			worker->job_pool(nullptr);
+			worker->detach();
 		}
 
 		return workers_to_stop.size();

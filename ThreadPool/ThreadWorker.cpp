@@ -25,7 +25,7 @@ namespace Thread
 	auto ThreadWorker::attach(const std::shared_ptr<JobPool>& pool, bool pause, std::string title) -> bool
 	{
 		std::scoped_lock lock(mutex_);
-		if (stopping_ || thread_.joinable())
+		if (detaching_ || stopping_ || thread_.joinable())
 		{
 			return false;
 		}
@@ -37,6 +37,14 @@ namespace Thread
 		pause_ = pause;
 		thread_worker_title_ = std::move(title);
 		return true;
+	}
+
+	auto ThreadWorker::detach(void) -> void
+	{
+		std::scoped_lock lock(mutex_);
+		job_pool_.reset();
+		detaching_ = false;
+		condition_.notify_one();
 	}
 
 	auto ThreadWorker::start(void) -> std::expected<void, std::string>
@@ -53,7 +61,7 @@ namespace Thread
 	auto ThreadWorker::launch(bool deferred) -> std::expected<void, std::string_view>
 	{
 		std::scoped_lock lock(mutex_);
-		if (stopping_ || thread_.joinable())
+		if (detaching_ || stopping_ || thread_.joinable())
 		{
 			return std::unexpected("worker is already running or stopping");
 		}
@@ -97,7 +105,13 @@ namespace Thread
 	auto ThreadWorker::remove_priority(JobPriorities priority) -> bool
 	{
 		std::scoped_lock lock(mutex_);
-		return std::erase(priorities_, priority) > 0 && priorities_.empty();
+		if (std::erase(priorities_, priority) == 0 || !priorities_.empty())
+		{
+			return false;
+		}
+		// Resetting priorities for reuse must not let this worker drain a replacement's jobs.
+		detaching_ = true;
+		return true;
 	}
 
 	auto ThreadWorker::pause(bool pause) -> void
@@ -143,6 +157,10 @@ namespace Thread
 	auto ThreadWorker::job_pool(std::shared_ptr<JobPool> pool) -> void
 	{
 		std::scoped_lock lock(mutex_);
+		if (detaching_)
+		{
+			return;
+		}
 		job_pool_ = pool;
 		condition_.notify_one();
 	}
@@ -193,7 +211,7 @@ namespace Thread
 							});
 
 			auto pool = job_pool_.lock();
-			if (!pool || priorities_.empty())
+			if (detaching_ || !pool || priorities_.empty())
 			{
 				break;
 			}

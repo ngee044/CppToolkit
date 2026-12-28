@@ -116,6 +116,7 @@ namespace RabbitMQ
 
 	private:
 		auto login(amqp_connection_state_t conn, amqp_socket_t* socket, const std::string& socket_type, int heartbeat) -> std::expected<void, std::string>;
+		auto start_thread_pool() -> std::expected<void, std::string>;
 		auto stop_receiving(void) -> void;
 		auto register_consumer(int target_channel_id, const std::string& target_queue) -> std::expected<std::string, std::string>;
 		auto unregister_consumer(int target_channel_id, const std::string& consumer_tag) -> std::expected<void, std::string>;

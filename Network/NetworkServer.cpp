@@ -393,8 +393,13 @@ namespace Network
 				{
 					return;
 				}
-				const auto remaining = remove_sessions([](NetworkSession& session)
-													   { return session.condition() == ConnectConditions::Expired || session.state() == SessionState::Closed; });
+				// A queued disconnect removes its own session. Reclaim failed notifications here.
+				const auto remaining = remove_sessions(
+					[](NetworkSession& session)
+					{
+						const auto state = session.state();
+						return state == SessionState::Closing || state == SessionState::Closed;
+					});
 				Logger::handle().write(LogTypes::Information,
 									   std::format("maintenance: sessions={} (heartbeat:{}s enabled:{})", remaining, heartbeat_interval_sec_, heartbeat_enabled_));
 				start_maintenance_job();
@@ -513,6 +518,7 @@ namespace Network
 					session->register_key(registered_key_);
 					// Apply heartbeat tolerance to the new session
 					session->set_max_missed_heartbeats(heartbeat_missed_tolerance_);
+					session->server_managed_ = true;
 					session->received_connection_callback(std::bind(&NetworkServer::received_connection, this, std::placeholders::_1));
 					session->received_binary_callback(
 						std::bind(&NetworkServer::received_binary, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
@@ -580,7 +586,7 @@ namespace Network
 
 		if (!condition_message.at("condition").as_bool())
 		{
-			remove_sessions([](NetworkSession& session) { return session.condition() == ConnectConditions::Expired; });
+			remove_sessions([&](NetworkSession& session) { return session.sub_id() == sub_id && session.condition() == ConnectConditions::Expired; });
 		}
 
 		{

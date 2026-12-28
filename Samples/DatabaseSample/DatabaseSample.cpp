@@ -136,6 +136,11 @@ auto run_query() -> std::expected<void, std::string>
 		}
 	}
 
+	if (query_.contains('\0'))
+	{
+		return std::unexpected("Query contains an embedded NUL byte.");
+	}
+
 	PostgresDB database(std::format("user={} dbname={} password={} host={} port={}", user_name_, db_name_, db_password_, host_, port_));
 	if (operation_ != "select")
 	{

@@ -145,6 +145,24 @@ namespace Utilities
 		}
 
 		stream_.clear();
+		if (openmode_ & std::ios::binary)
+		{
+			// Callers may remove the original after a successful full read. Detect short reads and growth.
+			stream_.seekg(0, std::ios::end);
+			const std::streamoff length = stream_.tellg();
+			if (length < 0 || static_cast<uintmax_t>(length) >= std::vector<uint8_t>{}.max_size())
+			{
+				return std::unexpected(std::format("invalid file size: {}", file_path_));
+			}
+			const auto size = static_cast<size_t>(length);
+			auto bytes = read_bytes(0, size + 1);
+			if (bytes && bytes->size() != size)
+			{
+				return std::unexpected(std::format("incomplete or changed file: {}", file_path_));
+			}
+			return bytes;
+		}
+
 		stream_.seekg(0, std::ios::beg);
 		if (!stream_)
 		{
@@ -202,7 +220,14 @@ namespace Utilities
 		}
 
 		stream_.clear();
+		// Compare stream positions so text-mode newline translation does not affect the check.
+		stream_.seekg(0, std::ios::end);
+		const auto end = stream_.tellg();
 		stream_.seekg(0, std::ios::beg);
+		if (end == std::streampos(-1) || !stream_)
+		{
+			return std::unexpected(std::format("failed to seek file: {}", file_path_));
+		}
 
 		std::string line;
 		std::deque<std::string> file_lines;
@@ -219,6 +244,11 @@ namespace Utilities
 		if (stream_.bad() || (stream_.fail() && !stream_.eof()))
 		{
 			return std::unexpected(std::format("cannot read file: {}", file_path_));
+		}
+		stream_.clear();
+		if (stream_.tellg() != end)
+		{
+			return std::unexpected(std::format("incomplete or changed file: {}", file_path_));
 		}
 		return file_lines;
 	}

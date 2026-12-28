@@ -89,6 +89,8 @@ class JobPool {
 	- string job_pool_title_
 	- bool lock_condition_
 	- function~void(JobPriorities)~ notify_callback_
+	- extract_queue(JobPriorities) JobQueues::node_type
+	- discard_queue(JobQueues::node_type) void
 	- discard_queued(bool) void
 	- map job_queues_
 }
@@ -113,6 +115,7 @@ class ThreadWorker {
 	+ priorities(const vector~JobPriorities~&) void
 
 	- attach(const shared_ptr~JobPool~&, bool, string) bool
+	- detach(void) void
 	- launch(bool) expected~void, string_view~
 	- activate(void) void
 	- request_stop(void) void
@@ -123,6 +126,7 @@ class ThreadWorker {
 	- mutex mutex_
 	- bool pause_
 	- bool stopping_
+	- bool detaching_
 	- bool deferred_
 	- weak_ptr~JobPool~ job_pool_
 	- string thread_worker_title_
@@ -190,7 +194,7 @@ CMake에서 `Thread` 타깃을 링크합니다. [ThreadSample](../Samples/Thread
 | `pause(true)` / `pause(false)` | 새 작업을 꺼내는 동작을 중지하거나 재개합니다. |
 | `stop(false)` 또는 `stop()` | 일시 정지 중에도 모든 워커를 먼저 깨운 뒤 각 워커가 처리할 수 있는 대기 작업을 마칠 때까지 기다립니다. |
 | `stop(true)` | 대기 작업을 버리고 이미 실행 중인 콜백이 끝나기를 기다립니다. |
-| `remove_workers(priority)` | 해당 우선순위의 대기 작업을 지우고 워커의 담당 목록에서 그 우선순위를 제거합니다. 담당 목록이 빈 워커는 종료합니다. |
+| `remove_workers(priority)` | 해당 우선순위의 대기 큐를 분리하고 워커의 담당 목록에서 그 우선순위를 제거합니다. 담당 목록이 빈 워커는 종료합니다. 제거 중인 워커는 새 작업을 가져오지 않으며, 분리가 끝난 뒤 우선순위를 다시 설정해 등록할 수 있습니다. |
 
 `ThreadWorker::priorities()`는 변경 중인 내부 목록을 참조하지 않도록 호출 시점의 복사본을 반환합니다. 반환값을 `auto&`로 받던 코드는 `auto`로 바꾸고, 라이브러리와 사용하는 프로그램을 함께 다시 빌드하세요.
 

@@ -110,18 +110,33 @@ namespace Network
 		std::unique_lock start_lock(start_mutex_);
 		std::unique_lock lock(mutex_);
 		start_lock.unlock();
-		if (!io_context_ || waiting_for_stop_ || tearing_down_)
+		if (!io_context_)
 		{
 			return;
 		}
-		waiting_for_stop_ = true;
-		if (seconds == 0)
+		const auto current = io_context_;
+		if (!tearing_down_)
 		{
-			stop_condition_.wait(lock, [this] { return tearing_down_; });
+			waiting_for_stop_ = true;
+			const auto requested = [&] { return tearing_down_ || io_context_ != current; };
+			if (seconds == 0)
+			{
+				stop_condition_.wait(lock, requested);
+			}
+			else
+			{
+				stop_condition_.wait_for(lock, std::chrono::seconds(seconds), requested);
+			}
 		}
-		else
+		if (io_context_ != current)
 		{
-			stop_condition_.wait_for(lock, std::chrono::seconds(seconds), [this] { return tearing_down_; });
+			return;
+		}
+		if (!waiting_for_stop_)
+		{
+			// The owner of this shutdown joins the workers before releasing its context.
+			stop_condition_.wait(lock, [&] { return io_context_ != current; });
+			return;
 		}
 		tearing_down_ = true;
 		waiting_for_stop_ = false;
@@ -141,7 +156,7 @@ namespace Network
 			tearing_down_ = true;
 			if (waiting_for_stop_)
 			{
-				stop_condition_.notify_one();
+				stop_condition_.notify_all();
 				return;
 			}
 		}
@@ -262,6 +277,7 @@ namespace Network
 		file_manager_->thread_pool(nullptr);
 		std::scoped_lock lock(mutex_);
 		io_context_.reset();
+		stop_condition_.notify_all();
 	}
 
 	auto NetworkClient::create_socket(const std::string& ip, uint16_t port) -> bool

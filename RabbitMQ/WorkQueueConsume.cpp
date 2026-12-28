@@ -116,7 +116,7 @@ namespace RabbitMQ
 		int channel_id = 0;
 		std::tie(channel_id, std::ignore) = declare_.value();
 
-		amqp_basic_qos_ok_t* result = amqp_basic_qos(conn_, channel_id, 0, 1, 0);
+		amqp_basic_qos(conn_, channel_id, 0, 1, 0);
 		auto reply = amqp_get_rpc_reply(conn_);
 		if (reply.reply_type != AMQP_RESPONSE_NORMAL)
 		{
@@ -174,32 +174,12 @@ namespace RabbitMQ
 
 	auto WorkQueueConsume::redeclare_channel(void) -> std::expected<void, std::string>
 	{
-		if (conn_ == nullptr)
-		{
-			return std::unexpected("Connection is not established");
-		}
-
-		if (!declare_.has_value())
-		{
-			return std::unexpected("Channel is not opened");
-		}
-
-		int channel_id = 0;
-		std::tie(channel_id, std::ignore) = declare_.value();
-
 		auto declared = declare_queue();
 		if (!declared)
 		{
 			return std::unexpected(declared.error());
 		}
 
-		amqp_basic_qos_ok_t* result = amqp_basic_qos(conn_, channel_id, 0, 1, 0);
-		auto reply = amqp_get_rpc_reply(conn_);
-		if (reply.reply_type != AMQP_RESPONSE_NORMAL)
-		{
-			return std::unexpected(reply_message(reply));
-		}
-
-		return {};
+		return prepare_consume();
 	}
 }

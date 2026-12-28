@@ -108,6 +108,8 @@ namespace Network
 
 	auto NetworkSession::start(std::shared_ptr<boost::asio::ip::tcp::socket> connected_socket, size_t socket_buffer_size) -> void
 	{
+		// The caller owns the I/O context, so stopping the session cannot join its active handlers.
+		std::scoped_lock completion_lock(io_completion_mutex_);
 		{
 			std::scoped_lock<std::mutex> lock(mutex_);
 			stopped_ = false;
@@ -154,9 +156,10 @@ namespace Network
 			handshake_timer_->expires_after(std::chrono::seconds(10));
 			auto self = shared_from_this();
 			handshake_timer_->async_wait(
-				[self](const boost::system::error_code& ec)
+				[self, connected_socket](const boost::system::error_code& ec)
 				{
-					if (ec == boost::asio::error::operation_aborted)
+					std::scoped_lock completion_lock(self->io_completion_mutex_);
+					if (ec == boost::asio::error::operation_aborted || self->socket() != connected_socket)
 					{
 						return;
 					}
@@ -247,7 +250,15 @@ namespace Network
 			return;
 		}
 
-		response_connection(false);
+		if (auto notified = response_connection(false); !notified)
+		{
+			// Let maintenance reclaim the session if the server cannot be notified.
+			std::scoped_lock lock(mutex_);
+			if (!stopped_)
+			{
+				state_ = SessionState::Closing;
+			}
+		}
 	}
 
 	auto NetworkSession::received_connection(const std::vector<uint8_t>& data) -> std::expected<void, std::string>
@@ -409,6 +420,8 @@ namespace Network
 
 	auto NetworkSession::response_connection(bool condition) -> std::expected<void, std::string>
 	{
+		// A remote close can race the last step of approval. Preserve the order in the server queue.
+		std::scoped_lock event_lock(connection_event_mutex_);
 #ifdef USE_ENCRYPT_MODULE
 		if (condition && encrypt_mode())
 		{
@@ -430,7 +443,6 @@ namespace Network
 
 		auto array_data = Converter::to_array(boost::json::serialize(message));
 
-		auto pool = thread_pool();
 		if (condition)
 		{
 			{
@@ -461,9 +473,13 @@ namespace Network
 				start_heartbeat();
 			}
 		}
-		if (pool)
+		// NetworkServer already queues the notification on its own worker.
+		if (!server_managed_)
 		{
-			return pool->push(std::make_shared<Job>(JobPriorities::Normal, array_data, received_connection_callback_, "received_connection_job"));
+			if (auto pool = thread_pool())
+			{
+				return pool->push(std::make_shared<Job>(JobPriorities::Normal, array_data, received_connection_callback_, "received_connection_job"));
+			}
 		}
 
 		if (received_connection_callback_ == nullptr)
@@ -497,9 +513,10 @@ namespace Network
 			heartbeat_timer_->expires_after(std::chrono::seconds(heartbeat_interval_sec_));
 			auto self = shared_from_this();
 			heartbeat_timer_->async_wait(
-				[self](const boost::system::error_code& ec)
+				[self, sock](const boost::system::error_code& ec)
 				{
-					if (ec == boost::asio::error::operation_aborted)
+					std::scoped_lock completion_lock(self->io_completion_mutex_);
+					if (ec == boost::asio::error::operation_aborted || self->socket() != sock)
 					{
 						return;
 					}

@@ -11,6 +11,7 @@
 #include "NetworkServer.h"
 
 #include <expected>
+#include <filesystem>
 #include <format>
 
 #include <algorithm>
@@ -109,6 +110,12 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	server_->received_file_callback(
 		[](const std::string& id, const std::string& sub_id, const std::string& message, const std::vector<uint8_t>& file_path) -> std::expected<void, std::string>
 		{
+			std::error_code error;
+			std::filesystem::remove(Converter::to_string(file_path), error);
+			if (error)
+			{
+				Logger::handle().write(LogTypes::Warning, std::format("cannot remove received file: {}", error.message()));
+			}
 			if (server_ == nullptr)
 			{
 				return std::unexpected("server has no handle");

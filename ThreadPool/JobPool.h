@@ -42,6 +42,9 @@ namespace Thread
 
 	private:
 		friend class ThreadPool;
+		using JobQueues = std::map<JobPriorities, std::deque<std::shared_ptr<Job>>>;
+		auto extract_queue(JobPriorities priority) -> JobQueues::node_type;
+		static auto discard_queue(JobQueues::node_type discarded) -> void;
 		auto discard_queued(bool lock_new_jobs) -> void;
 
 	private:
@@ -49,6 +52,6 @@ namespace Thread
 		std::string job_pool_title_;
 		bool lock_condition_;
 		std::function<void(JobPriorities)> notify_callback_;
-		std::map<JobPriorities, std::deque<std::shared_ptr<Job>>> job_queues_;
+		JobQueues job_queues_;
 	};
 } // namespace Thread

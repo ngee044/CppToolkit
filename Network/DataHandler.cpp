@@ -114,6 +114,7 @@ namespace Network
 
 	auto DataHandler::send_binary(const std::vector<uint8_t>& binary, const std::string& message) -> std::expected<void, std::string>
 	{
+		auto pool = thread_pool();
 		if (condition_ != ConnectConditions::Confirmed)
 		{
 			return std::unexpected(std::format("cannot send binary due to connect condition on {}: not confirmed", id()));
@@ -128,11 +129,12 @@ namespace Network
 		Combiner::append(data, Converter::to_array(message));
 		Combiner::append(data, binary);
 
-		return send(DataModes::Binary, data);
+		return enqueue_frame(pool, DataModes::Binary, data);
 	}
 
 	auto DataHandler::send_message(const std::string& message) -> std::expected<void, std::string>
 	{
+		auto pool = thread_pool();
 		if (condition_ != ConnectConditions::Confirmed)
 		{
 			return std::unexpected(std::format("cannot send message due to connect condition on {}: not confirmed", id()));
@@ -142,17 +144,17 @@ namespace Network
 		{
 			return std::unexpected("message exceeds the size limit");
 		}
-		return send(DataModes::Message, Converter::to_array(message));
+		return enqueue_frame(pool, DataModes::Message, Converter::to_array(message));
 	}
 
 	auto DataHandler::send_files(const std::vector<std::pair<std::string, std::string>>& file_informations) -> std::expected<void, std::string>
 	{
+		auto pool = thread_pool();
 		if (condition_ != ConnectConditions::Confirmed)
 		{
 			return std::unexpected(std::format("cannot send files due to connect condition on {}: not confirmed", id()));
 		}
 
-		auto pool = thread_pool();
 		if (!pool)
 		{
 			return std::unexpected("thread pool has no handle");
@@ -250,7 +252,7 @@ namespace Network
 		std::string temp_file_path = temp_path.string();
 
 		File temp_file;
-		auto open_result = temp_file.open(temp_file_path, std::ios::out | std::ios::binary | std::ios::app, std::locale());
+		auto open_result = temp_file.open(temp_file_path, std::ios::out | std::ios::binary | std::ios::noreplace, std::locale());
 		if (!open_result)
 		{
 			temp_file.close();
@@ -418,6 +420,7 @@ namespace Network
 
 			pool = thread_pool_;
 			thread_pool_.reset();
+			pending_file_results_ = 0;
 		}
 
 		Logger::handle().write(LogTypes::Sequence, "attempt to call destroy_thread_pool on DataHandler");
@@ -433,7 +436,8 @@ namespace Network
 			size = MIN_RECEIVING_BUFFER_SIZE;
 		}
 
-		if (buffer_size_ != size)
+		// Cancelled reads on a previous socket still own their destination until completion.
+		if (buffer_size_ != size || receiving_buffers_.use_count() > 1)
 		{
 			receiving_buffers_ = std::make_shared<uint8_t[]>(size);
 		}
@@ -549,15 +553,21 @@ namespace Network
 
 		// Socket ownership must enter the queue before teardown can detach the pool.
 		std::scoped_lock lock(mutex_);
-		if (!socket_ || pool != thread_pool_ || condition() == ConnectConditions::Expired)
+		const auto state = condition();
+		if (!socket_ || pool != thread_pool_ || state == ConnectConditions::Expired || (mode != DataModes::Connection && state != ConnectConditions::Confirmed))
 		{
 			return std::unexpected("connection changed while preparing the frame");
 		}
 
-		// A file transfer reserves its pending jobs at the start, not again for each result.
-		if (mode != DataModes::Connection && (mode != DataModes::File || !files.empty()))
+		// Keep each file's slot while a Low worker reads and encodes its result.
+		const bool file_result = mode == DataModes::File && files.empty();
+		if (file_result && pending_file_results_ == 0)
 		{
-			const auto pending = pool->job_pool()->job_count({});
+			return std::unexpected("file result without a pending transfer");
+		}
+		if (mode != DataModes::Connection && !file_result)
+		{
+			const auto pending = pool->job_pool()->job_count({ JobPriorities::Top }) + pending_file_results_;
 			if (pending >= MAX_PENDING_SEND_JOBS - files.size())
 			{
 				return std::unexpected("backpressure: too many pending send jobs");
@@ -568,12 +578,17 @@ namespace Network
 		{
 			return result;
 		}
+		if (file_result)
+		{
+			--pending_file_results_;
+		}
 		for (const auto& file : files)
 		{
 			if (auto queued = pool->push(file); !queued)
 			{
 				return queued;
 			}
+			++pending_file_results_;
 		}
 		return {};
 	}
@@ -635,7 +650,12 @@ namespace Network
 		auto handler = [this, guard = self_guard_, sock, buffer = receiving_buffers_, size, next = std::move(next)](boost::system::error_code ec, size_t length)
 		{
 			auto owner = guard.lock();
-			if (!owner || condition() == ConnectConditions::Expired)
+			if (!owner)
+			{
+				return;
+			}
+			std::scoped_lock completion_lock(io_completion_mutex_);
+			if (socket() != sock || condition() == ConnectConditions::Expired)
 			{
 				return;
 			}

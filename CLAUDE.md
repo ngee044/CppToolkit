@@ -107,13 +107,13 @@ DataHandler implements a binary protocol: start code → length → data → end
 |-----------|------------|-------------------|
 | Utilities (Logger, Converter, File, Folder, ArgumentParser) | 모든 샘플 (공통 의존) | 공통 검증 항목 |
 | ThreadPool, Job, ThreadWorker | ThreadSample | TC-1.1 ~ TC-1.4 |
-| Network (Server/Client/Session/DataHandler) | NetworkServerSample + NetworkClientSample | TC-2.1 ~ TC-2.8 |
+| Network (Server/Client/Session/DataHandler) | NetworkServerSample + NetworkClientSample | TC-2.1 ~ TC-2.10 |
 | Database (PostgresDB) | DatabaseClient | TC-3.1 ~ TC-3.6 |
 | FolderWatcher | FolderWatcherSample | TC-4.1 ~ TC-4.3 |
-| Folder (compression/decompression) | FolderCompression | TC-5.1 ~ TC-5.6 |
+| Folder (compression/decompression) | FolderCompression | TC-5.1 ~ TC-5.7 |
 | Kafka | KafkaSample | TC-6.1 ~ TC-6.4 |
 | Redis | RedisSample 및 선택 통합 테스트 | TC-8.1 ~ TC-8.7 |
-| RabbitMQ | 격리된 로컬 브로커 | 발행 후 소비 시 바이너리 본문 보존 |
+| RabbitMQ | 격리된 로컬 브로커 | 바이너리 본문 보존, 장애 후 재구독 및 중단 중 종료 |
 | AWSService (S3, SQS) | AWSServiceSample (`BUILD_AWS=1`) | TC-7.1 ~ TC-7.7, FIFO 재수신은 `--retry_message` 지정 |
 
 새로운 기능을 추가할 때는 관련 샘플에 테스트 시나리오를 추가하고, `docs/sample_test_cases.md`에 테스트 케이스를 함께 업데이트한다.

@@ -40,6 +40,7 @@ namespace Thread
 	private:
 		friend class ThreadPool;
 		auto attach(const std::shared_ptr<JobPool>& pool, bool pause, std::string title) -> bool;
+		auto detach(void) -> void;
 		auto launch(bool deferred) -> std::expected<void, std::string_view>;
 		auto activate(void) -> void;
 		auto request_stop(void) -> void;
@@ -52,6 +53,7 @@ namespace Thread
 
 		bool pause_ = false;
 		bool stopping_ = false;
+		bool detaching_ = false;
 		bool deferred_ = false;
 		std::weak_ptr<JobPool> job_pool_;
 		std::string thread_worker_title_;

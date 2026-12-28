@@ -58,11 +58,16 @@ namespace Thread
 		}
 	}
 
-	auto JobPool::clear(JobPriorities priority) -> void
+	auto JobPool::clear(JobPriorities priority) -> void { discard_queue(extract_queue(priority)); }
+
+	auto JobPool::extract_queue(JobPriorities priority) -> JobQueues::node_type
 	{
-		std::unique_lock lock(mutex_);
-		auto discarded = job_queues_.extract(priority);
-		lock.unlock();
+		std::scoped_lock lock(mutex_);
+		return job_queues_.extract(priority);
+	}
+
+	auto JobPool::discard_queue(JobQueues::node_type discarded) -> void
+	{
 		if (!discarded.empty())
 		{
 			discard_jobs(discarded.mapped());

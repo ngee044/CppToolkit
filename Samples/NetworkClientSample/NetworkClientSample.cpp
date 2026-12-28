@@ -11,6 +11,7 @@
 #include "NetworkClient.h"
 
 #include <expected>
+#include <filesystem>
 #include <format>
 
 #include <memory>
@@ -118,12 +119,18 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		client_->received_file_callback(
 			[](const std::string& message, const std::vector<uint8_t>& file_path) -> std::expected<void, std::string>
 			{
+				std::error_code error;
+				std::filesystem::remove(Converter::to_string(file_path), error);
+				if (error)
+				{
+					Logger::handle().write(LogTypes::Warning, std::format("cannot remove received file: {}", error.message()));
+				}
 				if (client_ == nullptr)
 				{
 					return std::unexpected("client has no handle");
 				}
 
-				Logger::handle().write(LogTypes::Information, std::format("received_binary: {}", message));
+				Logger::handle().write(LogTypes::Information, std::format("received_file: {}", message));
 
 				return client_->send_message(message);
 			});

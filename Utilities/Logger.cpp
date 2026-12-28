@@ -385,6 +385,14 @@ namespace Utilities
 			}
 			read_lines = std::move(*file_lines);
 		}
+		else
+		{
+			std::error_code error;
+			if (std::filesystem::symlink_status(target_path, error).type() != std::filesystem::file_type::not_found)
+			{
+				return removed_lines;
+			}
+		}
 
 		for (const auto& message : messages)
 		{

@@ -105,6 +105,7 @@ namespace Network
 
 	protected:
 		mutable std::mutex mutex_;
+		std::mutex io_completion_mutex_;
 
 	private:
 		std::string id_;
@@ -123,6 +124,7 @@ namespace Network
 #endif
 
 		std::shared_ptr<Thread::ThreadPool> thread_pool_;
+		size_t pending_file_results_ = 0;
 		std::shared_ptr<boost::asio::ip::tcp::socket> socket_;
 		std::shared_ptr<boost::asio::strand<boost::asio::any_io_executor>> strand_;
 		std::weak_ptr<void> self_guard_;

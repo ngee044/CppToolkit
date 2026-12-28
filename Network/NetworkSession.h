@@ -6,6 +6,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <chrono>
 #include <expected>
@@ -80,6 +81,9 @@ namespace Network
 		auto start_heartbeat(void) -> void;
 
 	private:
+		friend class NetworkServer;
+		std::mutex connection_event_mutex_;
+		bool server_managed_ = false;
 		SessionId session_id_;
 		SessionState state_;
 		std::string server_id_;

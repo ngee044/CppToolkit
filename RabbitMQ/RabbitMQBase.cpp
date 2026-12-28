@@ -74,7 +74,11 @@ namespace RabbitMQ
 	auto RabbitMQBase::start() -> std::expected<void, std::string>
 	{
 		stop();
+		return start_thread_pool();
+	}
 
+	auto RabbitMQBase::start_thread_pool() -> std::expected<void, std::string>
+	{
 		auto created = create_thread_pool();
 		if (!created)
 		{
@@ -87,6 +91,8 @@ namespace RabbitMQ
 			return std::unexpected(started.error());
 		}
 
+		std::scoped_lock lock(mutex_);
+		stop_promise_ = std::make_unique<std::promise<void>>();
 		return {};
 	}
 
@@ -98,7 +104,10 @@ namespace RabbitMQ
 			{
 				return std::unexpected("already waiting for stop");
 			}
-			stop_promise_ = std::make_unique<std::promise<void>>();
+			if (!stop_promise_)
+			{
+				return {};
+			}
 			stop_future_ = stop_promise_->get_future();
 		}
 		stop_future_.wait();
@@ -349,6 +358,8 @@ namespace RabbitMQ
 	}
 	auto RabbitMQBase::basic_disconnect() -> std::expected<void, std::string>
 	{
+		// A failed reconnect retains the subscriptions even when there is no live connection.
+		consume_information_container_.reset();
 		if (conn_ == nullptr)
 		{
 			return {};
@@ -370,8 +381,6 @@ namespace RabbitMQ
 		{
 			close_error = std::format("destroying connection failed: {}", status_message(static_cast<amqp_status_enum_>(status)));
 		}
-
-		consume_information_container_.reset();
 
 		conn_ = nullptr;
 
@@ -591,19 +600,7 @@ namespace RabbitMQ
 			return std::unexpected(logged_in.error());
 		}
 
-		auto created = create_thread_pool();
-		if (!created)
-		{
-			return std::unexpected(created.error());
-		}
-
-		auto started = thread_pool_->start();
-		if (!started)
-		{
-			return std::unexpected(started.error());
-		}
-
-		return {};
+		return start_thread_pool();
 	}
 
 	auto RabbitMQBase::basic_channel_open(int channel_id) -> std::expected<void, std::string>
