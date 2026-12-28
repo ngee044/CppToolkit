@@ -1,172 +1,108 @@
 #include "Compressor.h"
 
-#include "lz4.h"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+#include <lz4.h>
 
 namespace Utilities
 {
-	auto Compressor::compression(const std::vector<uint8_t>& original_data, uint16_t block_bytes)
-		-> std::expected<std::vector<uint8_t>, std::string>
+	auto Compressor::compression(const std::vector<uint8_t>& original_data, uint16_t block_bytes) -> std::expected<std::vector<uint8_t>, std::string>
 	{
 		if (original_data.empty())
 		{
 			return std::unexpected("the data field is empty.");
 		}
+		if (block_bytes == 0)
+		{
+			return std::unexpected("block size must be positive");
+		}
 
-		LZ4_stream_t lz4Stream_body;
-		size_t read_index = 0;
-		int32_t source_buffer_index = 0;
+		LZ4_stream_t stream;
+		LZ4_resetStream(&stream);
 
-		std::vector<std::vector<char>> source_buffer;
-		source_buffer.push_back(std::vector<char>());
-		source_buffer.push_back(std::vector<char>());
-		source_buffer[0].resize(block_bytes);
-		source_buffer[1].resize(block_bytes);
-
-		int32_t original_size = 0;
-		int32_t compress_size = LZ4_COMPRESSBOUND(block_bytes);
-		std::vector<char> compress_buffer;
-		compress_buffer.resize(compress_size);
+		// Keep consecutive blocks non-contiguous so the decoder only needs the preceding block.
+		const size_t stride = static_cast<size_t>(block_bytes) + 1;
+		std::vector<char> source(2 * stride);
+		size_t offset = 0;
+		std::vector<char> buffer(LZ4_COMPRESSBOUND(block_bytes));
 		std::vector<uint8_t> compressed_data;
-
-		char original_size_data[4];
-		char compress_size_data[4];
-
-		LZ4_resetStream(&lz4Stream_body);
-
-		while (true)
+		for (size_t index = 0; index < original_data.size();)
 		{
-			char* const source_buffer_pointer = source_buffer[source_buffer_index].data();
-			memset(source_buffer_pointer, 0, sizeof(char) * block_bytes);
-
-			const size_t inpBytes = ((original_data.size() - read_index) > block_bytes)
-										? block_bytes
-										: (original_data.size() - read_index);
-			if (0 == inpBytes)
+			const int32_t original_size = static_cast<int32_t>(std::min<size_t>(block_bytes, original_data.size() - index));
+			std::memcpy(source.data() + offset, original_data.data() + index, original_size);
+			const int32_t compressed_size = LZ4_compress_fast_continue(&stream, source.data() + offset, buffer.data(), original_size, static_cast<int>(buffer.size()), 1);
+			if (compressed_size <= 0)
 			{
-				break;
+				return std::unexpected("cannot compress data");
 			}
 
-			original_size = inpBytes;
+			const int32_t header[] = { original_size, compressed_size };
+			const auto* bytes = reinterpret_cast<const uint8_t*>(header);
+			compressed_data.insert(compressed_data.end(), bytes, bytes + sizeof(header));
+			compressed_data.insert(compressed_data.end(), buffer.data(), buffer.data() + compressed_size);
 
-			memcpy(source_buffer_pointer, original_data.data() + read_index, sizeof(char) * inpBytes);
-
-			{
-				char* const compress_buffer_pointer = compress_buffer.data();
-				memset(compress_buffer_pointer, 0, sizeof(char) * compress_size);
-
-				const int32_t compressed_size
-					= LZ4_compress_fast_continue(&lz4Stream_body, (const char*)source_buffer_pointer,
-												 (char*)compress_buffer_pointer, (int32_t)inpBytes, compress_size, 1);
-				if (compressed_size <= 0)
-				{
-					break;
-				}
-
-				memcpy(original_size_data, &original_size, sizeof(int32_t));
-				memcpy(compress_size_data, &compressed_size, sizeof(int32_t));
-
-				compressed_data.insert(compressed_data.end(), original_size_data, original_size_data + sizeof(int32_t));
-				compressed_data.insert(compressed_data.end(), compress_size_data, compress_size_data + sizeof(int32_t));
-				compressed_data.insert(compressed_data.end(), compress_buffer_pointer,
-									   compress_buffer_pointer + compressed_size);
-			}
-
-			read_index += inpBytes;
-			source_buffer_index = (source_buffer_index + 1) % 2;
+			index += original_size;
+			offset = stride - offset;
 		}
-
-		source_buffer[0].clear();
-		source_buffer[1].clear();
-		source_buffer.clear();
-
-		if (compressed_data.empty())
-		{
-			return std::unexpected("cannot compress data");
-		}
-
 		return compressed_data;
 	}
 
-	auto Compressor::decompression(const std::vector<uint8_t>& compressed_data, uint16_t block_bytes)
+	auto Compressor::decompression(const std::vector<uint8_t>& compressed_data, uint16_t block_bytes) -> std::expected<std::vector<uint8_t>, std::string>
+	{
+		return decompression(compressed_data, block_bytes, std::numeric_limits<size_t>::max());
+	}
+
+	auto Compressor::decompression(const std::vector<uint8_t>& compressed_data, uint16_t block_bytes, size_t max_output_bytes)
 		-> std::expected<std::vector<uint8_t>, std::string>
 	{
 		if (compressed_data.empty())
 		{
 			return std::unexpected("the data field is empty.");
 		}
+		if (block_bytes == 0)
+		{
+			return std::unexpected("block size must be positive");
+		}
 
-		LZ4_streamDecode_t lz4StreamDecode_body;
-
-		int32_t read_index = 0;
-		int32_t original_size = 0;
-		int32_t compressed_size = 0;
-
-		int32_t target_buffer_index = 0;
-
-		std::vector<std::vector<char>> target_buffer;
-		target_buffer.push_back(std::vector<char>());
-		target_buffer.push_back(std::vector<char>());
-		target_buffer[0].resize(block_bytes);
-		target_buffer[1].resize(block_bytes);
-
-		int32_t compress_size = LZ4_COMPRESSBOUND(block_bytes);
-		std::vector<char> compress_buffer;
-		compress_buffer.resize(compress_size);
+		LZ4_streamDecode_t stream;
+		LZ4_setStreamDecode(&stream, nullptr, 0);
+		const size_t stride = static_cast<size_t>(block_bytes) + 1;
+		std::vector<char> target(2 * stride);
+		size_t offset = 0;
 		std::vector<uint8_t> decompressed_data;
-
-		LZ4_setStreamDecode(&lz4StreamDecode_body, nullptr, 0);
-
-		while (true)
+		for (size_t index = 0; index < compressed_data.size();)
 		{
-			char* const compress_buffer_pointer = compress_buffer.data();
-
-			memset(compress_buffer_pointer, 0, sizeof(char) * compress_size);
-			if ((compressed_data.size() - read_index) < 1)
+			int32_t header[2];
+			if (compressed_data.size() - index < sizeof(header))
 			{
-				break;
+				return std::unexpected("incomplete compressed block header");
+			}
+			std::memcpy(header, compressed_data.data() + index, sizeof(header));
+			index += sizeof(header);
+			const auto [original_size, compressed_size] = header;
+			if (original_size <= 0 || original_size > block_bytes || compressed_size <= 0 || compressed_size > LZ4_COMPRESSBOUND(original_size)
+				|| static_cast<size_t>(compressed_size) > compressed_data.size() - index)
+			{
+				return std::unexpected("invalid compressed block length");
 			}
 
-			memcpy(&original_size, compressed_data.data() + read_index, sizeof(int32_t));
-			if (0 >= original_size)
+			if (static_cast<size_t>(original_size) > max_output_bytes - decompressed_data.size())
 			{
-				break;
-			}
-			read_index += sizeof(int32_t);
-
-			memcpy(&compressed_size, compressed_data.data() + read_index, sizeof(int32_t));
-			if (0 >= compressed_size)
-			{
-				break;
-			}
-			read_index += sizeof(int32_t);
-
-			memcpy(compress_buffer_pointer, compressed_data.data() + read_index, sizeof(char) * compressed_size);
-			read_index += compressed_size;
-
-			char* const target_buffer_pointer = target_buffer[target_buffer_index].data();
-			const int32_t decompressed_size
-				= LZ4_decompress_safe_continue(&lz4StreamDecode_body, (const char*)compress_buffer_pointer,
-											   (char*)target_buffer_pointer, compressed_size, block_bytes);
-			if (decompressed_size <= 0)
-			{
-				break;
+				return std::unexpected("decompressed data exceeds size limit");
 			}
 
-			decompressed_data.insert(decompressed_data.end(), target_buffer_pointer,
-									 target_buffer_pointer + decompressed_size);
-
-			target_buffer_index = (target_buffer_index + 1) % 2;
+			const auto* source = reinterpret_cast<const char*>(compressed_data.data() + index);
+			auto* buffer = target.data() + offset;
+			if (LZ4_decompress_safe_continue(&stream, source, buffer, compressed_size, original_size) != original_size)
+			{
+				return std::unexpected("cannot decompress block to its declared size");
+			}
+			decompressed_data.insert(decompressed_data.end(), buffer, buffer + original_size);
+			index += compressed_size;
+			offset = stride - offset;
 		}
-
-		target_buffer[0].clear();
-		target_buffer[1].clear();
-		target_buffer.clear();
-
-		if (decompressed_data.empty())
-		{
-			return std::unexpected("cannot decompress data");
-		}
-
 		return decompressed_data;
 	}
-}
+} // namespace Utilities

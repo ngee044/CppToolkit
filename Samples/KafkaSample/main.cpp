@@ -1,7 +1,9 @@
 #include <iostream>
+#include <format>
+#include <string_view>
 #include <chrono>
-#include <thread>
 #include <expected>
+#include "Generator.h"
 #include "KafkaQueueEmitter.h"
 #include "KafkaQueueConsume.h"
 #include "KafkaConfig.h"
@@ -9,12 +11,32 @@
 
 using namespace Kafka;
 
-int main()
+namespace
+{
+	auto display(std::string_view value) -> std::string
+	{
+		std::string text;
+		for (unsigned char byte : value)
+		{
+			if (byte < 0x20 || byte == 0x7f)
+			{
+				text += std::format("\\x{:02x}", byte);
+			}
+			else
+			{
+				text += static_cast<char>(byte);
+			}
+		}
+		return text;
+	}
+}
+
+auto main(void) -> int
 {
 	Kafka::KafkaConfig producer_config("127.0.0.1:9092");
 	producer_config.set_topic("test_topic");
 	producer_config.add_config("acks", "all");
-	// enable.idempotence is implicitly true with acks=all on Kafka 3.x+               
+	producer_config.add_config("message.timeout.ms", "3000");
 
 	Kafka::KafkaQueueEmitter producer(producer_config);
 
@@ -22,26 +44,15 @@ int main()
 		auto start_result = producer.start();
 		if (!start_result)
 		{
-			std::cerr << "Producer start failed: "
-					<< start_result.error() << std::endl;
+			std::cerr << "Producer start failed: " << start_result.error() << std::endl;
 			return -1;
 		}
 	}
 
+	Kafka::KafkaMessage message(producer_config.get_topic(), "myKey", "Hello Kafka from sample code!");
+	message.add_header("sample-id", Utilities::Generator::guid());
 	{
-		Kafka::KafkaMessage message("test_topic", "myKey", "Hello Kafka from sample code!");
-
-		DeliveryResult delivery_result(DeliveryResult::Status::Failed, "not attempted", {});
-		for (int attempt = 1; attempt <= 5; ++attempt)
-		{
-			delivery_result = producer.send(message);
-			if (delivery_result.get_status() == DeliveryResult::Status::Success)
-			{
-				break;
-			}
-			std::cerr << "Send attempt " << attempt << " failed, retrying in 3s..." << std::endl;
-			std::this_thread::sleep_for(std::chrono::seconds(3));
-		}
+		const auto delivery_result = producer.send(message);
 		if (delivery_result.get_status() != DeliveryResult::Status::Success)
 		{
 			std::cerr << "Send failed: " << delivery_result.get_message() << std::endl;
@@ -49,78 +60,69 @@ int main()
 			{
 				std::cerr << "Error: " << delivery_result.get_error().value() << std::endl;
 			}
+			producer.stop();
+			return -1;
 		}
-		else
-		{
-			std::cout << delivery_result.get_message() << std::endl;
-		}
+		std::cout << delivery_result.get_message() << std::endl;
 	}
 
-	// 4) Consumer
 	Kafka::KafkaConfig consumer_config("127.0.0.1:9092");
-	consumer_config.set_topic("test_topic");
+	consumer_config.set_topic(producer_config.get_topic());
 	consumer_config.set_group_id("test_consumer_group");
-	// auto.offset.reset, enable.auto.commit 등 원하는 설정을 추가
-	consumer_config.add_config("auto.offset.reset", "earliest"); // 예시
+	consumer_config.add_config("auto.offset.reset", "earliest");
 
 	Kafka::KafkaQueueConsume consumer(consumer_config);
 
-	// 5) Consumer start + connect + subscribe
 	{
 		auto start_result = consumer.start();
 		if (!start_result)
 		{
-			std::cerr << "Consumer start failed: "
-					<< start_result.error() << std::endl;
+			std::cerr << "Consumer start failed: " << start_result.error() << std::endl;
 			return -1;
 		}
 
-		auto sub_result = consumer.subscribe("test_topic");
+		auto sub_result = consumer.subscribe(consumer_config.get_topic());
 		if (!sub_result)
 		{
-			std::cerr << "Consumer subscribe failed: "
-					<< sub_result.error() << std::endl;
+			std::cerr << "Consumer subscribe failed: " << sub_result.error() << std::endl;
 			return -1;
 		}
 	}
 
-	// 6) Message polling
 	{
 		std::cout << "Polling messages..." << std::endl;
-		auto messages = consumer.poll(std::chrono::milliseconds(2000));
-		for (auto& msg : messages)
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		bool received = false;
+		while (!received && std::chrono::steady_clock::now() < deadline)
 		{
-			std::cout << "[Consumer] Received: "
-					<< "topic=" << msg.topic()
-					<< ", key=" << msg.key()
-					<< ", value=" << msg.value()
-					<< ", partition=" << msg.partition()
-					<< ", timestamp=" << msg.timestamp()
-					<< std::endl;
-
-			auto headers = msg.get_headers();
-			for (auto&& [h_key, h_val] : headers)
+			for (const auto& msg : consumer.poll(std::chrono::milliseconds(250)))
 			{
-				std::cout << "   header: " << h_key << " = " << h_val << std::endl;
+				if (msg.topic() != message.topic() || msg.key() != message.key() || msg.value() != message.value() || msg.get_headers() != message.get_headers())
+				{
+					continue;
+				}
+				received = true;
+				std::cout << "[Consumer] Received: "
+						  << "topic=" << msg.topic() << ", key=" << display(msg.key()) << ", value=" << display(msg.value()) << ", partition=" << msg.partition()
+						  << ", timestamp=" << msg.timestamp() << std::endl;
+
+				for (const auto& [h_key, h_val] : msg.get_headers())
+				{
+					std::cout << "   header: " << display(h_key) << " = " << display(h_val) << std::endl;
+				}
+				break;
 			}
+		}
+		if (!received)
+		{
+			std::cerr << "Sample message not received before poll timeout" << std::endl;
+			return -1;
 		}
 	}
 
-	// 7) stop & disconnect
-	{
-		// 필요 시, 전송 대기 중인 메시지 flush
-		producer.flush();
-
-		// stop() + wait_stop() 등
-		producer.stop();
-		//producer.wait_stop();  // 필요하면 호출
-	}
-
-	// Consumer 정리
-	{
-		consumer.stop();
-		//consumer.wait_stop();  // 필요하면 호출
-	}
+	producer.flush();
+	producer.stop();
+	consumer.stop();
 
 	std::cout << "Sample main completed." << std::endl;
 	return 0;

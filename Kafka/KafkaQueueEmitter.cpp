@@ -2,187 +2,117 @@
 
 #include "Logger.h"
 
+#include <chrono>
 #include <format>
+#include <future>
+#include <memory>
 
 using namespace Utilities;
 
 namespace Kafka
 {
-	KafkaQueueEmitter::KafkaQueueEmitter(const KafkaConfig& config)
-		: KafkaBase(config)
+	namespace
+	{
+		using Producer = kafka::clients::producer::KafkaProducer;
+		constexpr auto delivery_timeout = std::chrono::seconds(10);
+	} // namespace
+
+	KafkaQueueEmitter::KafkaQueueEmitter(const KafkaConfig& config) : KafkaBase(config)
 	{
 		Logger::handle().write(LogTypes::Information, "KafkaQueueEmitter initialized");
 	}
 
-	KafkaQueueEmitter::~KafkaQueueEmitter()
-	{
-		Logger::handle().write(LogTypes::Information, "KafkaQueueEmitter disconnect");
-		disconnect();
-	}
+	KafkaQueueEmitter::~KafkaQueueEmitter(void) { disconnect(); }
 
 	auto KafkaQueueEmitter::send(const KafkaMessage& message) -> DeliveryResult
 	{
-		if (!is_connected() || producer_ == nullptr)
-		{
-			Logger::handle().write(LogTypes::Error, "Failed to send message");
-			return DeliveryResult(
-				DeliveryResult::Status::Failed,
-				"Failed to send message",
-				"Producer is not connected"
-			);
-		}
-
-		try
-		{
-			auto record = create_producer_record(message);
-
-			auto delivery_promise = std::make_shared<std::promise<DeliveryResult>>();
-			auto delivery_future = delivery_promise->get_future();
-
-			producer_->send(record,
-				[delivery_promise](const kafka::clients::producer::RecordMetadata& metadata, const kafka::Error& error)
-				{
-					if (!error)
-					{
-						delivery_promise->set_value(DeliveryResult(
-							DeliveryResult::Status::Success,
-							std::format("Message delivered: {}", metadata.toString()),
-							{}
-						));
-					}
-					else
-					{
-						delivery_promise->set_value(DeliveryResult(
-							DeliveryResult::Status::Failed,
-							"Message delivery failed",
-							error.message()
-						));
-					}
-				},
-				kafka::clients::producer::KafkaProducer::SendOption::ToCopyRecordValue);
-
-			producer_->flush();
-
-			if (delivery_future.wait_for(std::chrono::seconds(10)) == std::future_status::timeout)
-			{
-				return DeliveryResult(
-					DeliveryResult::Status::Failed,
-					"Message delivery timed out",
-					"flush completed but delivery callback not received within 10 seconds"
-				);
-			}
-
-			return delivery_future.get();
-		}
-		catch (const kafka::KafkaException& e)
-		{
-			Logger::handle().write(LogTypes::Error, e.what());
-			return DeliveryResult(
-				DeliveryResult::Status::Failed,
-				"KafkaException on send",
-				e.what()
-			);
-		}
+		auto results = send_records({ &message, 1 });
+		return std::move(results.front());
 	}
 
-	auto KafkaQueueEmitter::send_batch(const std::vector<KafkaMessage>& messages) -> std::vector<DeliveryResult>
+	auto KafkaQueueEmitter::send_batch(const std::vector<KafkaMessage>& messages) -> std::vector<DeliveryResult> { return send_records(messages); }
+
+	auto KafkaQueueEmitter::send_records(std::span<const KafkaMessage> messages) -> std::vector<DeliveryResult>
 	{
+		if (messages.empty())
+		{
+			return {};
+		}
 		if (!is_connected() || producer_ == nullptr)
 		{
-			std::vector<DeliveryResult> results;
-			for (size_t i = 0; i < messages.size(); ++i)
-			{
-				results.emplace_back(DeliveryResult::Status::Failed, "Producer is not connected", std::string{});
-			}
-			return results;
+			return std::vector<DeliveryResult>(messages.size(), DeliveryResult(DeliveryResult::Status::Failed, "Failed to send message", "Producer is not connected"));
 		}
 
-		std::vector<std::shared_ptr<std::promise<DeliveryResult>>> promises;
-		promises.reserve(messages.size());
-
+		const auto deadline = std::chrono::steady_clock::now() + delivery_timeout;
+		std::vector<std::future<DeliveryResult>> deliveries;
+		deliveries.reserve(messages.size());
+		bool enqueued = false;
 		for (const auto& message : messages)
 		{
+			auto promise = std::make_shared<std::promise<DeliveryResult>>();
+			deliveries.push_back(promise->get_future());
 			try
 			{
-				auto record = create_producer_record(message);
-				auto delivery_promise = std::make_shared<std::promise<DeliveryResult>>();
-				promises.push_back(delivery_promise);
-
-				producer_->send(record,
-					[delivery_promise](const kafka::clients::producer::RecordMetadata& metadata, const kafka::Error& error)
+				producer_->send(
+					create_producer_record(message),
+					[promise](const kafka::clients::producer::RecordMetadata& metadata, const kafka::Error& error)
 					{
-						if (!error)
+						if (error)
 						{
-							delivery_promise->set_value(DeliveryResult(
-								DeliveryResult::Status::Success,
-								std::format("Message delivered: {}", metadata.toString()),
-								{}
-							));
+							promise->set_value(DeliveryResult(DeliveryResult::Status::Failed, "Message delivery failed", error.message()));
+							return;
 						}
-						else
-						{
-							delivery_promise->set_value(DeliveryResult(
-								DeliveryResult::Status::Failed,
-								"Message delivery failed",
-								error.message()
-							));
-						}
+						promise->set_value(DeliveryResult(DeliveryResult::Status::Success, std::format("Message delivered: {}", metadata.toString())));
 					},
-					kafka::clients::producer::KafkaProducer::SendOption::ToCopyRecordValue);
+					Producer::SendOption::ToCopyRecordValue, Producer::ActionWhileQueueIsFull::NoBlock);
+				enqueued = true;
 			}
 			catch (const kafka::KafkaException& e)
 			{
-				auto error_promise = std::make_shared<std::promise<DeliveryResult>>();
-				error_promise->set_value(DeliveryResult(DeliveryResult::Status::Failed, "KafkaException on send", e.what()));
-				promises.push_back(error_promise);
+				promise->set_value(DeliveryResult(DeliveryResult::Status::Failed, "KafkaException on send", e.what()));
 			}
 		}
 
-		producer_->flush();
-
-		std::vector<DeliveryResult> delivery_results;
-		delivery_results.reserve(promises.size());
-		for (auto& promise : promises)
+		// flush also drives callbacks when manual event polling is enabled.
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+		if (enqueued && remaining.count() > 0)
 		{
-			auto future = promise->get_future();
-			if (future.wait_for(std::chrono::seconds(10)) == std::future_status::timeout)
+			producer_->flush(remaining);
+		}
+
+		std::vector<DeliveryResult> results;
+		results.reserve(deliveries.size());
+		for (auto& delivery : deliveries)
+		{
+			if (delivery.wait_until(deadline) == std::future_status::ready)
 			{
-				delivery_results.emplace_back(DeliveryResult::Status::Failed, "Message delivery timed out", std::string{});
+				results.push_back(delivery.get());
 			}
 			else
 			{
-				delivery_results.push_back(future.get());
+				results.emplace_back(DeliveryResult::Status::Failed, "Message delivery timed out", "No delivery confirmation within 10 seconds; delivery status unknown");
 			}
 		}
-
-		return delivery_results;
+		return results;
 	}
 
-	auto KafkaQueueEmitter::flush() -> void
+	auto KafkaQueueEmitter::flush(void) -> void
 	{
-		if (producer_== nullptr)
+		if (producer_ == nullptr)
 		{
-			Logger::handle().write(LogTypes::Error, "KafkaQueueEmitter is nullptr");
+			Logger::handle().write(LogTypes::Error, "Producer is not connected");
 			return;
 		}
-
-		producer_->flush();
-	}
-
-	auto KafkaQueueEmitter::close() -> void
-	{
-		if (!is_connected() || producer_ == nullptr)
+		if (auto error = producer_->flush(delivery_timeout))
 		{
-			return;
+			Logger::handle().write(LogTypes::Error, std::format("Kafka flush failed: {}", error.message()));
 		}
-
-		disconnect();
 	}
 
-	auto KafkaQueueEmitter::connect() -> std::expected<void, std::string>
-	{
-		Logger::handle().write(LogTypes::Information, "Connecting Kafka Producer");
+	auto KafkaQueueEmitter::close(void) -> void { disconnect(); }
 
+	auto KafkaQueueEmitter::connect(void) -> std::expected<void, std::string>
+	{
 		if (producer_ != nullptr)
 		{
 			return {};
@@ -191,90 +121,63 @@ namespace Kafka
 		try
 		{
 			auto properties = config_.get_properties();
-			properties.put("topic.metadata.refresh.interval.ms", "500");
-
-			producer_ = std::make_unique<kafka::clients::producer::KafkaProducer>(properties);
-			if (producer_ != nullptr)
+			// Every send owns a completion promise, including successful deliveries.
+			properties.put("delivery.report.only.error", "false");
+			if (!properties.contains("message.timeout.ms") && !properties.contains("delivery.timeout.ms") && !properties.contains("transactional.id"))
 			{
-				status_ = KafkaStatus::Connected;
-
-				// Warm up: trigger metadata fetch for the configured topic
-				producer_->flush();
-				std::this_thread::sleep_for(std::chrono::seconds(2));
-
-				Logger::handle().write(LogTypes::Information, "Kafka Producer Connected");
+				properties.put("message.timeout.ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(delivery_timeout).count()));
 			}
 
+			producer_ = std::make_unique<Producer>(properties);
+			status_ = KafkaStatus::Connected;
+			Logger::handle().write(LogTypes::Information, "Kafka Producer initialized");
+			return {};
+		}
+		catch (const std::exception& e)
+		{
+			status_ = KafkaStatus::Error;
+			auto error = std::format("Producer Connect Error = {}", e.what());
+			Logger::handle().write(LogTypes::Error, error);
+			return std::unexpected(error);
+		}
+	}
+
+	auto KafkaQueueEmitter::disconnect(void) -> std::expected<void, std::string>
+	{
+		if (producer_ == nullptr)
+		{
+			return {};
+		}
+
+		status_ = KafkaStatus::Disconnecting;
+		try
+		{
+			// close performs its own bounded flush, then purges outstanding records.
+			producer_->close(delivery_timeout);
+			producer_.reset();
+			status_ = KafkaStatus::Disconnected;
+			Logger::handle().write(LogTypes::Information, "Kafka Producer Disconnected");
 			return {};
 		}
 		catch (const kafka::KafkaException& e)
 		{
-			std::string error_message = std::format("Producer Connect Error = {}", e.what());
-			Logger::handle().write(LogTypes::Error, error_message);
-			return std::unexpected(error_message);
+			status_ = KafkaStatus::Error;
+			auto error = std::format("Error Disconnecting producer: {}", e.what());
+			Logger::handle().write(LogTypes::Error, error);
+			return std::unexpected(error);
 		}
-	}
-
-	auto KafkaQueueEmitter::disconnect() -> std::expected<void, std::string>
-	{
-		if (status_ == KafkaStatus::Disconnected)
-		{
-			return {};
-		}
-
-		if (producer_ == nullptr)
-		{
-			return std::unexpected("producer is nullptr");
-		}
-
-		status_ = KafkaStatus::Disconnecting;
-
-		try
-		{
-			producer_->flush();
-			producer_->close();
-			producer_.reset();
-
-			status_ = KafkaStatus::Disconnected;
-
-			Logger::handle().write(LogTypes::Information, "Kafka Producer Disconnected");
-
-			return {};
-		}
-		catch(const kafka::KafkaException& e)
-		{
-			std::string error_message = std::format("Error Disconnecting producer: {}", e.what());
-			Logger::handle().write(LogTypes::Error, error_message);
-			return std::unexpected(error_message);
-		}
-
 	}
 
 	auto KafkaQueueEmitter::create_producer_record(const KafkaMessage& message) -> kafka::clients::producer::ProducerRecord
 	{
-		kafka::clients::producer::ProducerRecord record(message.topic(),
-														message.key().empty() ? kafka::NullKey
-																			  : kafka::Key(message.key().c_str(), message.key().size()),
+		kafka::clients::producer::ProducerRecord record(message.topic(), message.partition(),
+														message.key().empty() ? kafka::NullKey : kafka::Key(message.key().data(), message.key().size()),
 														kafka::Value(message.value().data(), message.value().size()));
 
-		if (message.partition() > 0)
+		for (const auto& [key, value] : message.get_headers())
 		{
-			record.setPartition(message.partition());
+			record.headers().emplace_back(key, kafka::Header::Value(value.data(), value.size()));
 		}
-
-		for (auto&& header : message.get_headers())
-		{
-			auto& [h_key, h_val] = header;
-			record.headers().push_back(
-				kafka::Header(
-				kafka::Header::Key(h_key.c_str(), h_key.size()),
-				kafka::Header::Value(h_val.c_str(), h_val.size())
-				)
-			);
-		}
-
 		return record;
 	}
-
-
-}
+} // namespace Kafka

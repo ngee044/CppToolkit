@@ -7,14 +7,15 @@
 using namespace Utilities;
 namespace Kafka
 {
-	// 외부 라이브러리와 이름 중복으로 인해 교체가 필요하긴함
-	// KafkaQueueConsume -> KafkaQueueConsume
-	// KafkaProducer -> KafkaQueueEmitter
-	KafkaQueueConsume::KafkaQueueConsume(const KafkaConfig& config)
-		: KafkaBase(config)
+	namespace
 	{
-		Logger::handle().write(LogTypes::Information, "KafkaQueueConsume initalized");
-	}
+		auto payload(const kafka::ConstBuffer& buffer) -> std::string
+		{
+			return buffer.size() == 0 ? std::string{} : std::string(static_cast<const char*>(buffer.data()), buffer.size());
+		}
+	} // namespace
+
+	KafkaQueueConsume::KafkaQueueConsume(const KafkaConfig& config) : KafkaBase(config) { Logger::handle().write(LogTypes::Information, "KafkaQueueConsume initalized"); }
 
 	KafkaQueueConsume::~KafkaQueueConsume()
 	{
@@ -31,9 +32,8 @@ namespace Kafka
 
 		try
 		{
-			consumer_->subscribe({topic});
-			Logger::handle().write(LogTypes::Information,
-				std::format("KafkaConsumer Subscribed to topic: {}", topic));
+			consumer_->subscribe({ topic });
+			Logger::handle().write(LogTypes::Information, std::format("KafkaConsumer Subscribed to topic: {}", topic));
 
 			return {};
 		}
@@ -89,7 +89,7 @@ namespace Kafka
 
 			return {};
 		}
-		catch (const kafka::KafkaException& e)
+		catch (const std::exception& e)
 		{
 			auto message = std::format("[KafkaConsumer] connect() error: {}", e.what());
 			Logger::handle().write(LogTypes::Error, message);
@@ -151,18 +151,14 @@ namespace Kafka
 			{
 				if (!record.error())
 				{
-					KafkaMessage kafka_message(
-						record.topic(),
-						record.key().toString(),
-						record.value().toString()
-					);
+					KafkaMessage kafka_message(record.topic(), payload(record.key()), payload(record.value()));
 
 					kafka_message.partition(record.partition());
 					kafka_message.timestamp(record.timestamp().msSinceEpoch);
 
 					for (auto&& header : record.headers())
 					{
-						kafka_message.add_header(header.key, header.value.toString());
+						kafka_message.add_header(header.key, payload(header.value));
 					}
 
 					messages.push_back(std::move(kafka_message));
@@ -188,12 +184,11 @@ namespace Kafka
 		{
 			consumer_->commitSync();
 		}
-		catch(const kafka::KafkaException& e)
+		catch (const kafka::KafkaException& e)
 		{
 			auto msg = std::format("KafkaConsumer commit_sync error: {}", e.what());
 			Logger::handle().write(LogTypes::Error, msg);
 		}
-
 	}
 
 	auto KafkaQueueConsume::commit_async() -> void
@@ -206,7 +201,7 @@ namespace Kafka
 		{
 			consumer_->commitAsync();
 		}
-		catch(const kafka::KafkaException& e)
+		catch (const kafka::KafkaException& e)
 		{
 			auto msg = std::format("KafkaConsumer commit_async error: {}", e.what());
 			Logger::handle().write(LogTypes::Error, msg);
@@ -221,6 +216,5 @@ namespace Kafka
 		}
 		disconnect();
 	}
-
 
 }

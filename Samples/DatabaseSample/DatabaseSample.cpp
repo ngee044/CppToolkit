@@ -5,19 +5,21 @@
 #include "Converter.h"
 #include "PostgresDB.h"
 #include "ArgumentParser.h"
+#include "SampleOptions.h"
 
 #include <format>
 #include <expected>
 
 #include <string>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
 using namespace Utilities;
 using namespace Database;
 
 auto parse_arguments(ArgumentParser& arguments) -> void;
-auto read_query_from_file(const std::string& filename) -> std::tuple<std::optional<std::string>, std::optional<std::string>>;
-auto write_result_to_file(const std::string& filename, const std::vector<std::vector<std::variant<int, double, std::string, std::vector<std::string>>>>& rows) -> void;
+auto run_query() -> std::expected<void, std::string>;
 auto print_help_message() -> void;
 
 #ifdef _DEBUG
@@ -38,8 +40,6 @@ std::string query_file_;
 std::string output_file_;
 std::string operation_ = "select";
 
-std::shared_ptr<DatabaseInterface> database_ = nullptr;
-
 auto join_strings(const std::vector<std::string>& values) -> std::string
 {
 	std::string result;
@@ -59,34 +59,43 @@ auto join_strings(const std::vector<std::string>& values) -> std::string
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
 	ArgumentParser arguments(argc, argv);
+	if (arguments.to_string("--help"))
+	{
+		print_help_message();
+		return 0;
+	}
+	if (!Samples::parse_log_levels(arguments, write_console_, write_file_))
+	{
+		return 1;
+	}
 	parse_arguments(arguments);
 
 	if (user_name_.empty() || db_name_.empty() || db_password_.empty())
 	{
 		std::cout << "Error: Invalid database connection details." << std::endl;
 		print_help_message();
-		return 0;
+		return argc == 1 ? 0 : 1;
 	}
 
 	if (host_.empty() || port_ == 0)
 	{
-		std::cout << "Error: Invalid host or port." << std::endl;
+		std::cerr << "Error: Invalid host or port.\n";
 		print_help_message();
-		return 0;
+		return 1;
 	}
 
 	if (operation_ != "select" && operation_ != "insert" && operation_ != "update" && operation_ != "delete")
 	{
 		std::cout << "Error: Invalid operation type." << std::endl;
 		print_help_message();
-		return 0;
+		return 1;
 	}
 
-	if (query_.empty() && query_file_.empty())
+	if (query_file_.empty() && (query_.empty() || arguments.to_string("--query_file")))
 	{
 		std::cout << "Error: No query specified." << std::endl;
 		print_help_message();
-		return 0;
+		return 1;
 	}
 
 	Logger::handle().file_mode(write_file_);
@@ -95,104 +104,110 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 	Logger::handle().start("DatabaseClient");
 
-	database_ = std::make_shared<PostgresDB>(std::format("user={} dbname={} password={} host={} port={}", user_name_, db_name_, db_password_, host_, port_));
-
-	if (!query_file_.empty())
+	auto result = run_query();
+	if (!result)
 	{
-		auto [query, error] = read_query_from_file(query_file_);
-		if (query.has_value())
-		{
-			query_ = query.value();
-		}
-		else
-		{
-			Logger::handle().write(LogTypes::Error, error.value());
-		}
+		Logger::handle().write(LogTypes::Error, result.error());
 	}
-
-	if (query_.empty())
-	{
-		Logger::handle().write(LogTypes::Error, "No query specified. Use --query or --query_file option.");
-		Logger::handle().stop();
-		Logger::destroy();
-
-		return 0;
-	}
-
-	if (operation_ == "select")
-	{
-		auto query_result = database_->execute_query_and_get_result(query_);
-		if (!query_result)
-		{
-			Logger::handle().write(LogTypes::Error, std::format("Query execution failed: {}", query_result.error()));
-		}
-		else
-		{
-			for (const auto& row : query_result.value())
-			{
-				std::string row_string;
-				for (const auto& column : row)
-				{
-					std::visit(
-						[&](const auto& value)
-						{
-							if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::vector<std::string>>)
-							{
-								row_string += std::format("{{{}}}", join_strings(value));
-							}
-							else
-							{
-								row_string += std::format("{} ", value);
-							}
-						},
-						column);
-				}
-				Logger::handle().write(LogTypes::Information, std::format("Row: {}", row_string));
-			}
-
-			if (!output_file_.empty())
-			{
-				write_result_to_file(output_file_, query_result.value());
-			}
-		}
-	}
-	else
-	{
-		auto query_result = database_->execute_query(query_);
-		if (!query_result)
-		{
-			Logger::handle().write(LogTypes::Error, std::format("Query execution failed: {}", query_result.error()));
-		}
-		else
-		{
-			Logger::handle().write(LogTypes::Information, "Query executed successfully.");
-		}
-	}
-
 	Logger::handle().stop();
 	Logger::destroy();
 
-	return 0;
+	return result ? 0 : 1;
+}
+
+auto run_query() -> std::expected<void, std::string>
+{
+	if (!query_file_.empty())
+	{
+		File file;
+		if (auto opened = file.open(query_file_, std::ios::binary | std::ios::in); !opened)
+		{
+			return std::unexpected(std::format("Failed to open query file: {}", opened.error()));
+		}
+		auto bytes = file.read_bytes();
+		if (!bytes)
+		{
+			return std::unexpected(std::format("Failed to read query file: {}", bytes.error()));
+		}
+		query_ = Converter::to_string(*bytes);
+		if (query_.empty())
+		{
+			return std::unexpected("No query specified in query file.");
+		}
+	}
+
+	if (query_.contains('\0'))
+	{
+		return std::unexpected("Query contains an embedded NUL byte.");
+	}
+
+	PostgresDB database(std::format("user={} dbname={} password={} host={} port={}", user_name_, db_name_, db_password_, host_, port_));
+	if (operation_ != "select")
+	{
+		if (auto result = database.execute_query(query_); !result)
+		{
+			return std::unexpected(std::format("Query execution failed: {}", result.error()));
+		}
+		Logger::handle().write(LogTypes::Information, "Query executed successfully.");
+		return {};
+	}
+
+	auto rows = database.execute_query_and_get_result(query_);
+	if (!rows)
+	{
+		return std::unexpected(std::format("Query execution failed: {}", rows.error()));
+	}
+
+	File output;
+	if (!output_file_.empty())
+	{
+		if (auto opened = output.open(output_file_, std::ios::binary | std::ios::out); !opened)
+		{
+			return std::unexpected(std::format("Failed to open output file: {}", opened.error()));
+		}
+	}
+
+	for (const auto& row : *rows)
+	{
+		std::string row_string;
+		for (const auto& column : row)
+		{
+			std::visit(
+				[&](const auto& value)
+				{
+					if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::vector<std::string>>)
+					{
+						row_string += std::format("{{{}}}", join_strings(value));
+					}
+					else
+					{
+						row_string += std::format("{} ", value);
+					}
+				},
+				column);
+		}
+		Logger::handle().write(LogTypes::Information, std::format("Row: {}", row_string));
+		if (!output_file_.empty())
+		{
+			if (auto written = output.write_lines(std::vector<std::string>{ row_string }, true); !written)
+			{
+				return std::unexpected(std::format("Failed to write output file: {}", written.error()));
+			}
+		}
+	}
+	if (!output_file_.empty())
+	{
+		output.close();
+		Logger::handle().write(LogTypes::Information, std::format("Results written to file: {}", output_file_));
+	}
+	return {};
 }
 
 auto parse_arguments(ArgumentParser& arguments) -> void
 {
-	auto int_target = arguments.to_int("--write_console_log");
-	if (int_target != std::nullopt)
+	if (arguments.to_string("--port"))
 	{
-		write_console_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--write_file_log");
-	if (int_target != std::nullopt)
-	{
-		write_file_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--port");
-	if (int_target != std::nullopt)
-	{
-		port_ = int_target.value();
+		port_ = arguments.to_ushort("--port").value_or(0);
 	}
 
 	auto string_target = arguments.to_string("--user");
@@ -244,60 +259,6 @@ auto parse_arguments(ArgumentParser& arguments) -> void
 	}
 }
 
-auto read_query_from_file(const std::string& filename) -> std::tuple<std::optional<std::string>, std::optional<std::string>>
-{
-	File file;
-	auto open_result = file.open(filename, std::ios::binary | std::ios::in);
-	if (!open_result)
-	{
-		return { std::nullopt, std::format("Failed to open query file: {}", filename) };
-	}
-
-	auto bytes = file.read_bytes();
-	if (!bytes.has_value())
-	{
-		return { std::nullopt, std::format("Failed to read query file: {}", bytes.error()) };
-	}
-
-	return { Converter::to_string(bytes.value()), std::nullopt };
-}
-
-auto write_result_to_file(const std::string& filename, const std::vector<std::vector<std::variant<int, double, std::string, std::vector<std::string>>>>& rows) -> void
-{
-	File file;
-	auto open_result = file.open(filename, std::ios::binary | std::ios::out);
-	if (!open_result)
-	{
-		Logger::handle().write(LogTypes::Error, std::format("Failed to open output file: {}", filename));
-		return;
-	}
-
-	for (const auto& row : rows)
-	{
-		std::string row_string;
-		for (const auto& column : row)
-		{
-			std::visit(
-				[&](const auto& value)
-				{
-					if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::vector<std::string>>)
-					{
-						row_string += std::format("{{{}}}", join_strings(value));
-					}
-					else
-					{
-						row_string += std::format("{} ", value);
-					}
-				},
-				column);
-		}
-		file.write_lines(std::vector<std::string>{ row_string }, true);
-	}
-	file.close();
-
-	Logger::handle().write(LogTypes::Information, std::format("Results written to file: {}", filename));
-}
-
 auto print_help_message() -> void
 {
 	std::cout << "Usage: DatabaseClient [OPTIONS]" << std::endl;
@@ -312,7 +273,7 @@ auto print_help_message() -> void
 	std::cout << "  --query_file <filename>   File containing SQL query to execute" << std::endl;
 	std::cout << "  --operation <operation>   Operation type: select, insert, update, delete (default: select)" << std::endl;
 	std::cout << "  --output_file <filename>  File to write query results (for select operations)" << std::endl;
-	std::cout << "  --write_console_log <level> Console log level (default: 4 in Debug, 2 in Release)" << std::endl;
+	std::cout << "  --write_console_log <level> Console log level (default: 6 in Debug, 4 in Release)" << std::endl;
 	std::cout << "  --write_file_log <level>  File log level (default: 0)" << std::endl;
 	std::cout << std::endl;
 	std::cout << "Note: At least one of --query or --query_file must be provided." << std::endl;

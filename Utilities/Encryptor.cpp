@@ -5,6 +5,7 @@
 #include "Converter.h"
 
 #include "cryptopp/aes.h"
+#include "cryptopp/cryptlib.h"
 #include "cryptopp/hex.h"
 #include "cryptopp/modes.h"
 #include "cryptopp/osrng.h"
@@ -28,9 +29,7 @@ namespace Utilities
 				 Converter::to_base64(std::vector<uint8_t>(iv, iv + CryptoPP::AES::BLOCKSIZE)) };
 	}
 
-	auto Encryptor::encryption(const std::vector<uint8_t>& original_data,
-							   const std::string& key_string,
-							   const std::string& iv_string)
+	auto Encryptor::encryption(const std::vector<uint8_t>& original_data, const std::string& key_string, const std::string& iv_string)
 		-> std::expected<std::vector<uint8_t>, std::string>
 	{
 		if (original_data.empty())
@@ -43,27 +42,31 @@ namespace Utilities
 			return std::unexpected("Key or IV is not provided. encryption cannot be performed.");
 		}
 
-		std::vector<uint8_t> encrypted;
-		std::vector<uint8_t> key = Converter::from_base64(key_string);
-		std::vector<uint8_t> iv = Converter::from_base64(iv_string);
+		try
+		{
+			std::vector<uint8_t> encrypted;
+			std::vector<uint8_t> key = Converter::from_base64(key_string);
+			std::vector<uint8_t> iv = Converter::from_base64(iv_string);
 
-		CryptoPP::CBC_Mode<CryptoPP::AES>::Encryption enc;
-		enc.SetKeyWithIV(key.data(), key.size(), iv.data(), iv.size());
+			CryptoPP::CBC_Mode<CryptoPP::AES>::Encryption enc;
+			enc.SetKeyWithIV(key.data(), key.size(), iv.data(), iv.size());
 
-		encrypted.resize(original_data.size() + CryptoPP::AES::BLOCKSIZE);
-		CryptoPP::ArraySink cs(&encrypted[0], encrypted.size());
+			encrypted.resize(original_data.size() + CryptoPP::AES::BLOCKSIZE);
+			CryptoPP::ArraySink cs(&encrypted[0], encrypted.size());
 
-		CryptoPP::ArraySource(original_data.data(), original_data.size(), true,
-							  new CryptoPP::StreamTransformationFilter(enc, new CryptoPP::Redirector(cs)));
+			CryptoPP::ArraySource(original_data.data(), original_data.size(), true, new CryptoPP::StreamTransformationFilter(enc, new CryptoPP::Redirector(cs)));
 
-		encrypted.resize((size_t)cs.TotalPutLength());
+			encrypted.resize((size_t)cs.TotalPutLength());
 
-		return encrypted;
+			return encrypted;
+		}
+		catch (const CryptoPP::Exception&)
+		{
+			return std::unexpected("encryption failed");
+		}
 	}
 
-	auto Encryptor::decryption(const std::vector<uint8_t>& encrypted_data,
-							   const std::string& key_string,
-							   const std::string& iv_string)
+	auto Encryptor::decryption(const std::vector<uint8_t>& encrypted_data, const std::string& key_string, const std::string& iv_string)
 		-> std::expected<std::vector<uint8_t>, std::string>
 	{
 		if (encrypted_data.empty())
@@ -76,22 +79,28 @@ namespace Utilities
 			return std::unexpected("Key or IV is not provided. decryption cannot be performed.");
 		}
 
-		std::vector<uint8_t> decrypted;
-		std::vector<uint8_t> key = Converter::from_base64(key_string);
-		std::vector<uint8_t> iv = Converter::from_base64(iv_string);
+		try
+		{
+			std::vector<uint8_t> decrypted;
+			std::vector<uint8_t> key = Converter::from_base64(key_string);
+			std::vector<uint8_t> iv = Converter::from_base64(iv_string);
 
-		CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption dec;
-		dec.SetKeyWithIV(key.data(), key.size(), iv.data(), iv.size());
+			CryptoPP::CBC_Mode<CryptoPP::AES>::Decryption dec;
+			dec.SetKeyWithIV(key.data(), key.size(), iv.data(), iv.size());
 
-		decrypted.resize(encrypted_data.size());
-		CryptoPP::ArraySink rs((uint8_t*)&decrypted[0], decrypted.size());
+			decrypted.resize(encrypted_data.size());
+			CryptoPP::ArraySink rs((uint8_t*)&decrypted[0], decrypted.size());
 
-		CryptoPP::ArraySource(encrypted_data.data(), encrypted_data.size(), true,
-							  new CryptoPP::StreamTransformationFilter(dec, new CryptoPP::Redirector(rs)));
+			CryptoPP::ArraySource(encrypted_data.data(), encrypted_data.size(), true, new CryptoPP::StreamTransformationFilter(dec, new CryptoPP::Redirector(rs)));
 
-		decrypted.resize((size_t)rs.TotalPutLength());
+			decrypted.resize((size_t)rs.TotalPutLength());
 
-		return decrypted;
+			return decrypted;
+		}
+		catch (const CryptoPP::Exception&)
+		{
+			return std::unexpected("decryption failed");
+		}
 	}
 }
 

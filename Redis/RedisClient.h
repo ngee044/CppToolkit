@@ -3,7 +3,9 @@
 #include "RedisConnector.h"
 
 #include <expected>
+#include <map>
 #include <string>
+#include <string_view>
 #include <optional>
 #include <vector>
 #include <utility>
@@ -31,12 +33,9 @@ namespace Redis
 		auto rpop(const std::string& key) -> std::expected<std::optional<std::string>, std::string>;
 		auto lrange(const std::string& key, long start = 0, long stop = -1) -> std::expected<std::vector<std::string>, std::string>;
 
-		auto blpop(const std::string& key,
-				   const std::optional<long>& timeout_seconds = std::nullopt) -> std::expected<std::optional<std::string>, std::string>;
+		auto blpop(const std::string& key, const std::optional<long>& timeout_seconds = std::nullopt) -> std::expected<std::optional<std::string>, std::string>;
 
-		auto zadd(const std::string& key,
-				  const std::vector<std::pair<std::string, double>>& members,
-				  long ttl_seconds = 0) -> std::expected<long long, std::string>;
+		auto zadd(const std::string& key, const std::vector<std::pair<std::string, double>>& members, long ttl_seconds = 0) -> std::expected<long long, std::string>;
 		auto zrange(const std::string& key, long start = 0, long stop = -1, bool with_scores = false) -> std::expected<std::vector<std::string>, std::string>;
 		auto zrem(const std::string& key, const std::vector<std::string>& members) -> std::expected<long long, std::string>;
 
@@ -60,20 +59,13 @@ namespace Redis
 
 		auto xdel(const std::string& key, const std::vector<std::string>& ids) -> std::expected<long long, std::string>;
 
-		auto xrange(const std::string& key,
-					const std::string& start = "-",
-					const std::string& end = "+",
-					long count = 0) -> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>;
+		auto xrange(const std::string& key, const std::string& start = "-", const std::string& end = "+", long count = 0)
+			-> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>;
 
-		auto xrevrange(const std::string& key,
-					   const std::string& end = "+",
-					   const std::string& start = "-",
-					   long count = 0) -> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>;
+		auto xrevrange(const std::string& key, const std::string& end = "+", const std::string& start = "-", long count = 0)
+			-> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>;
 
-		auto xgroup_create(const std::string& key,
-						   const std::string& group_name,
-						   const std::string& id = "$",
-						   bool mkstream = false) -> std::expected<void, std::string>;
+		auto xgroup_create(const std::string& key, const std::string& group_name, const std::string& id = "$", bool mkstream = false) -> std::expected<void, std::string>;
 
 		auto xgroup_destroy(const std::string& key, const std::string& group_name) -> std::expected<void, std::string>;
 
@@ -90,28 +82,20 @@ namespace Redis
 		template <typename TansactionFunction>
 		auto transaction_functions(TansactionFunction&& transaction_function) -> std::expected<sw::redis::QueuedReplies, std::string>
 		{
-			if (connector_ == nullptr)
+			auto ready = ensure_connected("start transaction");
+			if (!ready)
 			{
-				return std::unexpected("Connector is not created.");
-			}
-
-			if (!connector_->is_connected())
-			{
-				auto connect_result = connector_->connect();
-				if (!connect_result.has_value())
-				{
-					return std::unexpected(std::format("failed to start transaction: {}", connect_result.error()));
-				}
-			}
-
-			auto transaction = connector_->get_transaction();
-			if (transaction == nullptr)
-			{
-				return std::unexpected("failed to get redis connection.");
+				return std::unexpected(ready.error());
 			}
 
 			try
 			{
+				auto transaction = connector_->get_transaction();
+				if (transaction == nullptr)
+				{
+					return std::unexpected("failed to get redis connection.");
+				}
+
 				transaction_function(transaction);
 
 				return transaction->exec();
@@ -125,6 +109,9 @@ namespace Redis
 		}
 
 	private:
+		auto ensure_connected(std::string_view operation) -> std::expected<void, std::string>;
+		auto prepare_write(std::string_view operation, long ttl_seconds) -> std::expected<void, std::string>;
+
 		std::shared_ptr<RedisConnector> connector_;
 	};
 }

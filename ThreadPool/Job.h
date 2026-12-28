@@ -2,11 +2,10 @@
 
 #include "JobPriorities.h"
 
-#include <tuple>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
-#include <optional>
 #include <expected>
 #include <functional>
 
@@ -18,10 +17,7 @@ namespace Thread
 	public:
 		Job(JobPriorities priority, const std::string& title = "Job", bool use_time_stamp = true);
 		Job(JobPriorities priority, const std::vector<uint8_t>& data, const std::string& title = "Job", bool use_time_stamp = true);
-		Job(JobPriorities priority,
-			const std::function<std::expected<void, std::string>(void)>& callback,
-			const std::string& title = "Job",
-			bool use_time_stamp = true);
+		Job(JobPriorities priority, const std::function<std::expected<void, std::string>(void)>& callback, const std::string& title = "Job", bool use_time_stamp = true);
 		Job(JobPriorities priority,
 			bool condition,
 			const std::function<std::expected<void, std::string>(bool)>& callback,
@@ -66,7 +62,7 @@ namespace Thread
 		virtual auto working(void) -> std::expected<void, std::string>;
 
 	private:
-		auto callback_safe_caller(const std::function<std::expected<void, std::string>()>& func) -> std::expected<void, std::string>;
+		auto callback_safe_caller(void) -> std::expected<void, std::string>;
 
 	private:
 		std::string title_;

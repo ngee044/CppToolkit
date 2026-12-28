@@ -22,6 +22,7 @@ set(SOURCE_FILES
 	KafkaMessage.cpp
 )
 
+set(CMAKE_FIND_PACKAGE_PREFER_CONFIG TRUE)
 find_package(unofficial-modern-cpp-kafka CONFIG REQUIRED)
 
 project(${LIBRARY_NAME} VERSION 1.0.0.0)

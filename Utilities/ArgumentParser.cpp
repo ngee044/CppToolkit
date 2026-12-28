@@ -1,17 +1,58 @@
 #include "ArgumentParser.h"
 
-#include <format>
-
-#include "boost/dll.hpp"
-
 #include "Converter.h"
 
-#include <regex>
 #include <algorithm>
-#include <filesystem>
+#include <charconv>
+#include <cctype>
+#include <concepts>
+#include <format>
+#include <string_view>
+
+#include <boost/dll/runtime_symbol_info.hpp>
 
 namespace Utilities
 {
+	namespace
+	{
+		auto trim(std::string_view text) -> std::string_view
+		{
+			constexpr std::string_view spaces = " \t\n\r\f\v";
+			const auto first = text.find_first_not_of(spaces);
+			if (first == std::string_view::npos)
+			{
+				return {};
+			}
+			return text.substr(first, text.find_last_not_of(spaces) - first + 1);
+		}
+
+		template <std::integral Integer> auto parse_integer(std::string_view text) -> std::optional<Integer>
+		{
+			text = trim(text);
+			if (text.starts_with('+'))
+			{
+				text.remove_prefix(1);
+				if (text.starts_with('-'))
+				{
+					return std::nullopt;
+				}
+			}
+			if (text.empty())
+			{
+				return std::nullopt;
+			}
+
+			Integer value{};
+			const auto end = text.data() + text.size();
+			const auto [next, error] = std::from_chars(text.data(), end, value);
+			if (error != std::errc{} || next != end)
+			{
+				return std::nullopt;
+			}
+			return value;
+		}
+	}
+
 	ArgumentParser::ArgumentParser(int32_t argc, char* argv[]) { arguments_ = parse(argc, argv); }
 
 	ArgumentParser::ArgumentParser(int32_t argc, wchar_t* argv[]) { arguments_ = parse(argc, argv); }
@@ -40,116 +81,44 @@ namespace Utilities
 		}
 
 		std::vector<std::string> result;
-		std::regex reg(R"(\s*([^,]+)\s*)");
-		std::smatch match;
-
-		for (auto it = std::sregex_iterator(target->second.begin(), target->second.end(), reg); it != std::sregex_iterator(); ++it)
+		for (const auto& item : Converter::split(target->second, ","))
 		{
-			match = *it;
-			result.push_back(match[1].str());
+			if (auto value = trim(item); !value.empty())
+			{
+				result.emplace_back(value);
+			}
 		}
-
 		return result;
 	}
 
 	auto ArgumentParser::to_bool(const std::string& key) const -> std::optional<bool>
 	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
-
-		auto temp = *target;
-		transform(temp.begin(), temp.end(), temp.begin(), ::tolower);
-
-		return temp.compare("true") == 0;
+		return to_string(key).transform(
+			[](std::string value)
+			{
+				std::ranges::transform(value, value.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+				return value == "true";
+			});
 	}
 
-	auto ArgumentParser::to_short(const std::string& key) const -> std::optional<int16_t>
-	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
+	auto ArgumentParser::to_short(const std::string& key) const -> std::optional<int16_t> { return to_string(key).and_then(parse_integer<int16_t>); }
 
-		return (int16_t)atoi((*target).c_str());
-	}
+	auto ArgumentParser::to_ushort(const std::string& key) const -> std::optional<uint16_t> { return to_string(key).and_then(parse_integer<uint16_t>); }
 
-	auto ArgumentParser::to_ushort(const std::string& key) const -> std::optional<uint16_t>
-	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
+	auto ArgumentParser::to_int(const std::string& key) const -> std::optional<int32_t> { return to_string(key).and_then(parse_integer<int32_t>); }
 
-		return (uint16_t)atoi((*target).c_str());
-	}
+	auto ArgumentParser::to_uint(const std::string& key) const -> std::optional<uint32_t> { return to_string(key).and_then(parse_integer<uint32_t>); }
 
-	auto ArgumentParser::to_int(const std::string& key) const -> std::optional<int32_t>
-	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
+	auto ArgumentParser::to_long(const std::string& key) const -> std::optional<int64_t> { return to_string(key).and_then(parse_integer<int64_t>); }
 
-		return (int32_t)atoi((*target).c_str());
-	}
-
-	auto ArgumentParser::to_uint(const std::string& key) const -> std::optional<uint32_t>
-	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
-
-		return (uint32_t)atoi((*target).c_str());
-	}
-
-	auto ArgumentParser::to_long(const std::string& key) const -> std::optional<int64_t>
-	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
-
-#ifdef _WIN32
-		return (int64_t)atoll((*target).c_str());
-#else
-		return (int64_t)atol((*target).c_str());
-#endif
-	}
-
-	auto ArgumentParser::to_ulong(const std::string& key) const -> std::optional<uint64_t>
-	{
-		auto target = to_string(key);
-		if (target == std::nullopt)
-		{
-			return std::nullopt;
-		}
-
-#ifdef _WIN32
-		return (uint64_t)atoll((*target).c_str());
-#else
-		return (uint64_t)atol((*target).c_str());
-#endif
-	}
+	auto ArgumentParser::to_ulong(const std::string& key) const -> std::optional<uint64_t> { return to_string(key).and_then(parse_integer<uint64_t>); }
 
 	auto ArgumentParser::parse(int32_t argc, char* argv[]) -> std::map<std::string, std::string>
 	{
-		std::filesystem::path program_path(argv[0]);
-		program_name_ = boost::dll::program_location().string();
-		program_folder_ = std::format("{}/", boost::dll::program_location().parent_path().string());
-
 		std::vector<std::string> arguments;
 		for (int32_t index = 1; index < argc; ++index)
 		{
-			arguments.push_back(argv[index]);
+			arguments.emplace_back(argv[index]);
 		}
 
 		return parse(arguments);
@@ -157,10 +126,6 @@ namespace Utilities
 
 	auto ArgumentParser::parse(int32_t argc, wchar_t* argv[]) -> std::map<std::string, std::string>
 	{
-		std::filesystem::path program_path(argv[0]);
-		program_name_ = boost::dll::program_location().string();
-		program_folder_ = std::format("{}/", boost::dll::program_location().parent_path().string());
-
 		std::vector<std::string> arguments;
 		for (int32_t index = 1; index < argc; ++index)
 		{
@@ -172,49 +137,36 @@ namespace Utilities
 
 	auto ArgumentParser::parse(const std::vector<std::string>& arguments) -> std::map<std::string, std::string>
 	{
+		const auto program_path = boost::dll::program_location();
+		program_name_ = program_path.string();
+		program_folder_ = std::format("{}/", program_path.parent_path().string());
+
 		std::map<std::string, std::string> result;
-
-		size_t argc = arguments.size();
-		std::string argument_id;
-		for (size_t index = 0; index < argc; ++index)
+		for (size_t index = 0; index < arguments.size(); ++index)
 		{
-			argument_id = arguments[index];
-			size_t offset = argument_id.find("--", 0);
-			if (offset != 0)
+			const auto& argument_id = arguments[index];
+			if (!argument_id.starts_with("--"))
 			{
 				continue;
 			}
-
-			if (argument_id.compare("--help") == 0)
+			if (const auto separator = argument_id.find('='); separator != std::string::npos)
 			{
-				result.insert({ argument_id, "display help" });
+				result.insert_or_assign(argument_id.substr(0, separator), argument_id.substr(separator + 1));
+				continue;
+			}
+			if (argument_id == "--help" || argument_id == "--version")
+			{
+				result.emplace(argument_id, argument_id == "--help" ? "display help" : "display version");
+				continue;
+			}
+			if (index + 1 >= arguments.size() || arguments[index + 1].starts_with("--"))
+			{
+				result.insert_or_assign(argument_id, std::string{});
 				continue;
 			}
 
-			if (argument_id.compare("--version") == 0)
-			{
-				result.insert({ argument_id, "display version" });
-				continue;
-			}
-
-			if (index + 1 >= argc)
-			{
-				break;
-			}
-
-			auto target = result.find(argument_id);
-			if (target == result.end())
-			{
-				result.insert({ argument_id, arguments[index + 1] });
-				++index;
-
-				continue;
-			}
-
-			target->second = arguments[index + 1];
-			++index;
+			result.insert_or_assign(argument_id, arguments[++index]);
 		}
-
 		return result;
 	}
 }

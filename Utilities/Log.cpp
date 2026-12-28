@@ -1,8 +1,3 @@
-// Log.cpp – clang‑friendly version (macOS & Windows)
-// -----------------------------------------------
-// * Wrap Visual Studio‑only pragmas in _MSC_VER checks
-// * Tag intentionally unused variables with [[maybe_unused]] to silence -Wunused‑variable when -Werror is on
-//
 #include "Log.h"
 
 #include "Converter.h"
@@ -10,26 +5,26 @@
 #include <boost/json.hpp>
 
 #include <chrono>
-#include <unordered_map>
+#include <array>
+#include <string_view>
+#include <utility>
 #include <format>
 
 namespace Utilities
 {
-	Log::Log(const LogTypes& type, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
-		: log_type_(type)
-		, time_point_(std::chrono::system_clock::now())
-		, start_time_flag_(time)
-		, end_time_flag_(std::chrono::high_resolution_clock::now())
-		, datetime_format_("{:%Y-%m-%d %H:%M:%S}.{:03}{:03}")
+	namespace
 	{
-		message_types_.insert({ LogTypes::Exception, "EXCEPTION" });
-		message_types_.insert({ LogTypes::Error, "ERROR" });
-		message_types_.insert({ LogTypes::Warning, "WARNING" });
-		message_types_.insert({ LogTypes::Information, "INFORMATION" });
-		message_types_.insert({ LogTypes::Debug, "DEBUG" });
-		message_types_.insert({ LogTypes::Sequence, "SEQUENCE" });
-		message_types_.insert({ LogTypes::Parameter, "PARAMETER" });
-		message_types_.insert({ LogTypes::Packet, "PACKET" });
+		constexpr auto type_name(LogTypes type) -> std::string_view
+		{
+			constexpr std::array<std::string_view, 9> names{ "", "EXCEPTION", "ERROR", "WARNING", "INFORMATION", "DEBUG", "SEQUENCE", "PARAMETER", "PACKET" };
+			const auto index = std::to_underlying(type);
+			return index < names.size() ? names[index] : std::string_view{};
+		}
+	}
+
+	Log::Log(const LogTypes& type, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+		: log_type_(type), time_point_(std::chrono::system_clock::now()), end_time_flag_(std::chrono::high_resolution_clock::now()), start_time_flag_(time)
+	{
 	}
 
 	Log::~Log() = default;
@@ -44,23 +39,16 @@ namespace Utilities
 
 	std::string Log::create_json(const std::string& message) const
 	{
-		auto message_type = message_types_.find(log_type_);
-		auto base_time = time_point_.time_since_epoch();
-
-		const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(base_time).count() % 1000;
-		const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(base_time).count() % 1000;
-		const auto datetime_str = std::vformat(datetime_format_, std::make_format_args(time_point_, milliseconds, microseconds));
-
-		// Unused in JSON but kept for parity with the original code – silence warnings.
-		[[maybe_unused]] const std::string debug_line = std::format("{} {}", datetime_str, message);
+		const auto message_type = type_name(log_type_);
+		const auto datetime_str = std::format("{:%F %T}", std::chrono::floor<std::chrono::microseconds>(time_point_));
 
 		boost::json::object json_message;
 		json_message["datetime"] = datetime_str;
 		json_message["message"] = message;
 
-		if (message_type != message_types_.end())
+		if (!message_type.empty())
 		{
-			json_message["message_type"] = message_type->second;
+			json_message["message_type"] = message_type;
 		}
 
 		if (start_time_flag() != std::nullopt)
@@ -73,20 +61,16 @@ namespace Utilities
 
 	std::string Log::create_message(const std::string& message) const
 	{
-		auto message_type = message_types_.find(log_type_);
-		auto base_time = time_point_.time_since_epoch();
+		const auto message_type = type_name(log_type_);
+		const auto datetime_str = std::format("{:%F %T}", std::chrono::floor<std::chrono::microseconds>(time_point_));
 
-		const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(base_time).count() % 1000;
-		const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(base_time).count() % 1000;
-		const auto datetime_str = std::vformat(datetime_format_, std::make_format_args(time_point_, milliseconds, microseconds));
-
-		if (message_type == message_types_.end())
+		if (message_type.empty())
 		{
 			std::string result = std::format("[{}]{}", datetime_str, message);
 			return start_time_flag() ? std::format("{} {}", result, time_stamp()) : result;
 		}
 
-		std::string result = std::format("[{}][{}] {}", datetime_str, message_type->second, message);
+		std::string result = std::format("[{}][{}] {}", datetime_str, message_type, message);
 		return start_time_flag() ? std::format("{} {}", result, time_stamp()) : result;
 	}
 	std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>> Log::start_time_flag() const { return start_time_flag_; }

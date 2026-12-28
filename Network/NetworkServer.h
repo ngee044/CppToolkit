@@ -6,8 +6,8 @@
 #include <boost/asio/steady_timer.hpp>
 
 #include <mutex>
-#include <atomic>
-#include <future>
+#include <condition_variable>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -53,16 +53,15 @@ namespace Network
 		auto wait_stop(uint32_t seconds = 0) -> std::expected<void, std::string>;
 		auto stop(void) -> std::expected<void, std::string>;
 
-		auto received_connection_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, bool)>& callback) -> void;
+		auto received_connection_callback(const std::function<std::expected<void, std::string>(const std::string&, const std::string&, bool)>& callback) -> void;
 		auto received_binary_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>&
-				callback) -> void;
-		auto received_message_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)>& callback) -> void;
+			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>& callback)
+			-> void;
+		auto received_message_callback(const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)>& callback)
+			-> void;
 		auto received_file_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>&
-				callback) -> void;
+			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>& callback)
+			-> void;
 		auto received_files_callback(
 			const std::function<std::expected<void, std::string>(
 				const std::string&, const std::string&, const std::vector<std::string>&, const std::vector<std::pair<std::string, std::string>>&)>& callback) -> void;
@@ -81,21 +80,21 @@ namespace Network
 							const std::string& sub_id,
 							const std::vector<std::string>& failures,
 							const std::vector<std::pair<std::string, std::string>>& successes) -> std::expected<void, std::string>;
+		auto run(void) -> std::expected<void, std::string>;
 
 	private:
-		auto create_io_context(uint16_t port) -> bool;
+		auto create_io_context(uint16_t port) -> std::expected<void, std::string>;
 		auto destroy_io_context(void) -> void;
 
-		auto create_thread_pool(void) -> void;
+		auto create_thread_pool(void) -> std::expected<void, std::string>;
 		auto destroy_thread_pool(void) -> void;
 
-		auto drop_sessions(void) -> void;
+		auto remove_sessions(const std::function<bool(NetworkSession&)>& match) -> size_t;
+		auto send_to_sessions(const std::string& id, const std::string& sub_id, const std::function<std::expected<void, std::string>(NetworkSession&)>& send)
+			-> std::expected<void, std::string>;
 
-		auto start_main_job(void) -> void;
-
-	auto wait_connection(void) -> void;
+		auto wait_connection(void) -> void;
 		auto received_connection_handler(const std::vector<uint8_t>& condition) -> std::expected<void, std::string>;
-		auto run(void) -> std::expected<void, std::string>;
 
 		// Periodic maintenance: cleanup expired/closed sessions
 		auto start_maintenance_job(void) -> void;
@@ -121,16 +120,16 @@ namespace Network
 
 		std::mutex mutex_;
 		std::vector<std::shared_ptr<NetworkSession>> sessions_;
+		size_t pending_removals_ = 0;
 
-		std::future<bool> future_status_;
-		std::unique_ptr<std::promise<bool>> promise_status_;
+		std::condition_variable stop_condition_;
+		bool waiting_for_stop_ = false;
+		bool tearing_down_ = false;
 
 		std::shared_ptr<Thread::ThreadPool> thread_pool_;
 		std::shared_ptr<boost::asio::io_context> io_context_;
 		std::shared_ptr<boost::asio::ip::tcp::acceptor> acceptor_;
 		std::shared_ptr<boost::asio::steady_timer> maintenance_timer_;
-
-		std::atomic<bool> tearing_down_;
 
 		// Session cleaner interval (seconds)
 		uint32_t maintenance_interval_sec_;
@@ -140,8 +139,7 @@ namespace Network
 
 		std::function<std::expected<void, std::string>(const std::string&, const std::string&, bool)> received_connection_callback_;
 		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)> received_message_callback_;
-		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>
-			received_file_callback_;
+		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)> received_file_callback_;
 		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>
 			received_binary_callback_;
 		std::function<std::expected<void, std::string>(

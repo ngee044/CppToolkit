@@ -26,12 +26,11 @@ project(${LIBRARY_NAME} VERSION 1.0.0.0)
 
 add_library(${LIBRARY_NAME} ${HEADER_FILES} ${SOURCE_FILES})
 target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(${LIBRARY_NAME} PUBLIC Thread)
 
 find_package(rabbitmq-c CONFIG REQUIRED)
-if(WIN32)
+if(TARGET rabbitmq::rabbitmq AND (WIN32 OR NOT TARGET rabbitmq::rabbitmq-static))
     target_link_libraries(${LIBRARY_NAME} PUBLIC rabbitmq::rabbitmq)
 else()
     target_link_libraries(${LIBRARY_NAME} PUBLIC rabbitmq::rabbitmq-static)
 endif()
-
-target_link_libraries(${LIBRARY_NAME} PUBLIC Thread)

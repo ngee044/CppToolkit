@@ -15,6 +15,12 @@ namespace RabbitMQ
 	{
 	}
 
+	WorkQueueConsume::~WorkQueueConsume(void)
+	{
+		// A reconnect uses declare_ until the consumer worker exits.
+		stop();
+	}
+
 	auto WorkQueueConsume::connect(int heartbeat) -> std::expected<void, std::string>
 	{
 		declare_.reset();
@@ -43,6 +49,11 @@ namespace RabbitMQ
 		if (declare_.has_value())
 		{
 			return std::unexpected("Channel is already opened");
+		}
+
+		if (queue_name.contains('\0'))
+		{
+			return std::unexpected("invalid queue name");
 		}
 
 		declare_ = { channel_id, queue_name };
@@ -105,7 +116,7 @@ namespace RabbitMQ
 		int channel_id = 0;
 		std::tie(channel_id, std::ignore) = declare_.value();
 
-		amqp_basic_qos_ok_t* result = amqp_basic_qos(conn_, channel_id, 0, 1, 0);
+		amqp_basic_qos(conn_, channel_id, 0, 1, 0);
 		auto reply = amqp_get_rpc_reply(conn_);
 		if (reply.reply_type != AMQP_RESPONSE_NORMAL)
 		{
@@ -115,10 +126,9 @@ namespace RabbitMQ
 		return {};
 	}
 
-	auto WorkQueueConsume::register_consume(
-		int target_channel_id,
-		const std::string& queue_name,
-		const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)>& callback)
+	auto WorkQueueConsume::register_consume(int target_channel_id,
+											const std::string& queue_name,
+											const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)>& callback)
 		-> std::expected<void, std::string>
 	{
 		if (conn_ == nullptr)
@@ -159,48 +169,17 @@ namespace RabbitMQ
 
 		auto [channel_id, queue_name] = declare_.value();
 
-		bool passive = false;
-		bool durable = true;
-		bool exclusive = false;
-		bool auto_delete = false;
-
-		auto declared = basic_declare_queue(conn_, channel_id, queue_name, passive, durable, exclusive, auto_delete);
-		if (!declared)
-		{
-			return std::unexpected(declared.error());
-		}
-
-		return declared.value();
+		return declare_work_queue(conn_, channel_id, queue_name);
 	}
 
 	auto WorkQueueConsume::redeclare_channel(void) -> std::expected<void, std::string>
 	{
-		if (conn_ == nullptr)
-		{
-			return std::unexpected("Connection is not established");
-		}
-
-		if (!declare_.has_value())
-		{
-			return std::unexpected("Channel is not opened");
-		}
-
-		int channel_id = 0;
-		std::tie(channel_id, std::ignore) = declare_.value();
-
 		auto declared = declare_queue();
 		if (!declared)
 		{
 			return std::unexpected(declared.error());
 		}
 
-		amqp_basic_qos_ok_t* result = amqp_basic_qos(conn_, channel_id, 0, 1, 0);
-		auto reply = amqp_get_rpc_reply(conn_);
-		if (reply.reply_type != AMQP_RESPONSE_NORMAL)
-		{
-			return std::unexpected(reply_message(reply));
-		}
-
-		return {};
+		return prepare_consume();
 	}
 }

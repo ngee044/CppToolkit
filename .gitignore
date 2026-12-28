@@ -61,5 +61,10 @@ CMakeLists.txt.user
 Thumbs.db
 AGENTS.md
 
-# Project documentation (local only)
-docs/
+# Local checks, fixtures and reports belong to each developer.
+/Tests/
+/docs/*
+!/docs/sample_test_cases.md
+!/docs/harness/
+/docs/harness/*
+!/docs/harness/README.md

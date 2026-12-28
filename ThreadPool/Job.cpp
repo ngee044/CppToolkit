@@ -6,50 +6,46 @@
 #include "JobPool.h"
 #include "Logger.h"
 
-#include <expected>
-#include <format>
-
-#include "boost/json.hpp"
-
+#include <bit>
 #include <cstring>
 #include <filesystem>
+#include <format>
+#include <locale>
 #include <optional>
+#include <utility>
+
+#include <boost/json.hpp>
 
 using namespace Utilities;
 
 namespace Thread
 {
-	Job::Job(JobPriorities priority, const std::string& title, bool use_time_stamp)
-		: title_(title), use_time_stamp_(use_time_stamp), priority_(priority), callback1_(nullptr), callback2_(nullptr), callback3_(nullptr), callback4_(nullptr)
+	namespace
 	{
+		constexpr auto little_endian(int32_t value) -> int32_t
+		{
+			if constexpr (std::endian::native == std::endian::big)
+			{
+				return std::byteswap(value);
+			}
+			return value;
+		}
 	}
+
+	Job::Job(JobPriorities priority, const std::string& title, bool use_time_stamp) : title_(title), use_time_stamp_(use_time_stamp), priority_(priority) {}
 
 	Job::Job(JobPriorities priority, const std::vector<uint8_t>& data, const std::string& title, bool use_time_stamp)
-		: title_(title), use_time_stamp_(use_time_stamp), data_(data), priority_(priority), callback1_(nullptr), callback2_(nullptr), callback3_(nullptr), callback4_(nullptr)
+		: title_(title), use_time_stamp_(use_time_stamp), data_(data), priority_(priority)
 	{
 	}
 
-	Job::Job(JobPriorities priority,
-			 const std::function<std::expected<void, std::string>(void)>& callback,
-			 const std::string& title,
-			 bool use_time_stamp)
-		: title_(title), use_time_stamp_(use_time_stamp), priority_(priority), callback1_(callback), callback2_(nullptr), callback3_(nullptr), callback4_(nullptr)
+	Job::Job(JobPriorities priority, const std::function<std::expected<void, std::string>(void)>& callback, const std::string& title, bool use_time_stamp)
+		: title_(title), use_time_stamp_(use_time_stamp), priority_(priority), callback1_(callback)
 	{
 	}
 
-	Job::Job(JobPriorities priority,
-			 bool condition,
-			 const std::function<std::expected<void, std::string>(bool)>& callback,
-			 const std::string& title,
-			 bool use_time_stamp)
-		: title_(title)
-		, use_time_stamp_(use_time_stamp)
-		, data_({ (condition ? (uint8_t)1 : (uint8_t)0) })
-		, priority_(priority)
-		, callback1_(nullptr)
-		, callback2_(callback)
-		, callback3_(nullptr)
-		, callback4_(nullptr)
+	Job::Job(JobPriorities priority, bool condition, const std::function<std::expected<void, std::string>(bool)>& callback, const std::string& title, bool use_time_stamp)
+		: title_(title), use_time_stamp_(use_time_stamp), data_{ static_cast<uint8_t>(condition) }, priority_(priority), callback2_(callback)
 	{
 	}
 
@@ -58,15 +54,10 @@ namespace Thread
 			 const std::function<std::expected<void, std::string>(const int&)>& callback,
 			 const std::string& title,
 			 bool use_time_stamp)
-		: title_(title), use_time_stamp_(use_time_stamp), priority_(priority), callback1_(nullptr), callback2_(nullptr), callback3_(callback), callback4_(nullptr)
+		: title_(title), use_time_stamp_(use_time_stamp), data_(sizeof(condition)), priority_(priority), callback3_(callback)
 	{
-		auto size = sizeof(int32_t);
-
-		data_.resize(size);
-		for (size_t i = 0; i < size; ++i)
-		{
-			data_[i] = (condition >> (i * 8)) & 0xFF;
-		}
+		const auto value = little_endian(condition);
+		std::memcpy(data_.data(), &value, sizeof(value));
 	}
 
 	Job::Job(JobPriorities priority,
@@ -74,14 +65,7 @@ namespace Thread
 			 const std::function<std::expected<void, std::string>(const std::vector<uint8_t>&)>& callback,
 			 const std::string& title,
 			 bool use_time_stamp)
-		: title_(title)
-		, use_time_stamp_(use_time_stamp)
-		, data_(data)
-		, priority_(priority)
-		, callback1_(nullptr)
-		, callback2_(nullptr)
-		, callback3_(nullptr)
-		, callback4_(callback)
+		: title_(title), use_time_stamp_(use_time_stamp), data_(data), priority_(priority), callback4_(callback)
 	{
 	}
 
@@ -102,91 +86,19 @@ namespace Thread
 		auto start_time_flag = Logger::handle().chrono_start();
 
 		load();
-
-		std::expected<void, std::string> result;
-		if (callback1_)
+		if (!temporary_file_.empty() && data_.empty())
 		{
-			auto result = callback_safe_caller(callback1_);
-			destroy();
-
-			if (result.has_value())
-			{
-				Logger::handle().write(
-					LogTypes::Debug, std::format("completed work on {} [ {} ] with callback of 'bool(void)' : {}", title_, priority_string(priority_), true),
-					(use_time_stamp_ ? std::optional{ start_time_flag } : std::nullopt));
-			}
-
-			return result;
+			return std::unexpected(std::format("cannot read job backup: {}", temporary_file_));
 		}
 
-		if (callback2_)
-		{
-			uint8_t condition = data_.empty() ? (uint8_t)0 : data_[0];
-
-			result = callback_safe_caller([&, condition]() -> std::expected<void, std::string> { return callback2_((condition == 1) ? true : false); });
-			destroy();
-
-			if (result.has_value())
-			{
-				Logger::handle().write(
-					LogTypes::Debug, std::format("completed work on {} [ {} ] with callback of 'bool(bool)' : {}", title_, priority_string(priority_), true),
-					(use_time_stamp_ ? std::optional{ start_time_flag } : std::nullopt));
-			}
-
-			return result;
-		}
-
-		if (callback3_)
-		{
-			if (data_.size() < sizeof(int32_t))
-			{
-				destroy();
-
-				return std::unexpected(std::format("cannot complete {} [ {} ] : missing int payload", title_, priority_string(priority_)));
-			}
-
-			int32_t value = 0;
-			for (size_t i = 0; i < sizeof(int32_t); ++i)
-			{
-				value |= (static_cast<int32_t>(data_[i]) & 0xFF) << (i * 8);
-			}
-
-			result = callback_safe_caller([&, value]() -> std::expected<void, std::string> { return callback3_(value); });
-			destroy();
-
-			if (result.has_value())
-			{
-				Logger::handle().write(
-					LogTypes::Debug,
-					std::format("completed work on {} [ {} ] with callback of 'bool(const int&)' : {}", title_, priority_string(priority_), true),
-					(use_time_stamp_ ? std::optional{ start_time_flag } : std::nullopt));
-			}
-
-			return result;
-		}
-
-		if (callback4_)
-		{
-			result = callback_safe_caller([&]() -> std::expected<void, std::string> { return callback4_(data_); });
-			destroy();
-
-			if (result.has_value())
-			{
-				Logger::handle().write(LogTypes::Debug,
-									   std::format("completed work on {} [ {} ] with callback of 'bool(const std::vector<uint8_t>&)' : {}", title_,
-												   priority_string(priority_), true),
-									   (use_time_stamp_ ? std::optional{ start_time_flag } : std::nullopt));
-			}
-
-			return result;
-		}
-
-		result = callback_safe_caller([&]() -> std::expected<void, std::string> { return working(); });
+		auto result = callback_safe_caller();
 		destroy();
 
-		Logger::handle().write(LogTypes::Debug, std::format("completed work on {} [ {} ] : {}", title_, priority_string(priority_), result.has_value()),
-							   (use_time_stamp_ ? std::optional{ start_time_flag } : std::nullopt));
-
+		if (result)
+		{
+			Logger::handle().write(LogTypes::Debug, std::format("completed work on {} [ {} ]", title_, priority_string(priority_)),
+								   use_time_stamp_ ? std::optional{ start_time_flag } : std::nullopt);
+		}
 		return result;
 	}
 
@@ -209,7 +121,12 @@ namespace Thread
 
 	auto Job::to_json(void) -> const std::string
 	{
-		boost::json::object message{ { "job_title", title_ }, { "job_data", Converter::to_base64(data_) } };
+		boost::json::object message{ { "job_title", title_ } };
+#ifdef USE_ENCRYPT_MODULE
+		message["job_data"] = Converter::to_base64(data_);
+#else
+		message["job_data"] = boost::json::value_from(data_);
+#endif
 
 		return boost::json::serialize(message);
 	}
@@ -240,14 +157,31 @@ namespace Thread
 			return;
 		}
 
-		auto temp_filename = std::format("{}.{}", Generator::guid(), priority);
-		temporary_file_ = (std::filesystem::temp_directory_path() / folder_name / temp_filename).string();
+		std::error_code error;
+		auto folder = std::filesystem::temp_directory_path(error);
+		if (error)
+		{
+			Logger::handle().write(LogTypes::Error, error.message());
+			return;
+		}
 
+		const auto path = folder / folder_name / std::format("{}.{}", Generator::guid(), priority);
 		File target;
-		target.open(temporary_file_, std::ios::out | std::ios::binary | std::ios::trunc);
-		target.write_bytes(data_);
+		if (auto opened = target.open(path.string(), std::ios::out | std::ios::binary | std::ios::trunc, std::locale{}); !opened)
+		{
+			Logger::handle().write(LogTypes::Error, opened.error());
+			return;
+		}
+		const auto written = target.write_bytes(data_);
 		target.close();
+		if (!written)
+		{
+			Logger::handle().write(LogTypes::Error, written.error());
+			std::filesystem::remove(path, error);
+			return;
+		}
 
+		temporary_file_ = path.string();
 		data_.clear();
 	}
 
@@ -259,17 +193,13 @@ namespace Thread
 		}
 
 		File source;
-		source.open(temporary_file_, std::ios::in | std::ios::binary);
-		const auto source_data = source.read_bytes();
-		source.close();
-
-		if (!source_data)
+		if (auto opened = source.open(temporary_file_, std::ios::in | std::ios::binary, std::locale{}); !opened)
 		{
 			data_.clear();
 			return;
 		}
-
-		data_ = source_data.value();
+		auto data = source.read_bytes();
+		data_ = std::move(data).value_or(std::vector<uint8_t>{});
 	}
 
 	auto Job::get_data(void) -> std::vector<uint8_t>& { return data_; }
@@ -283,27 +213,42 @@ namespace Thread
 		return std::unexpected(std::format("cannot complete {}::working because it does not implemented", title_));
 	}
 
-	auto Job::callback_safe_caller(const std::function<std::expected<void, std::string>()>& func) -> std::expected<void, std::string>
+	auto Job::callback_safe_caller(void) -> std::expected<void, std::string>
 	{
 		try
 		{
-			return func();
-		}
-		catch (const std::overflow_error& message)
-		{
-			return std::unexpected(std::format("cannot complete {} [ {} ] on {} : {},\n{}", title_, priority_string(priority_), "Job", message.what(), to_json()));
-		}
-		catch (const std::runtime_error& message)
-		{
-			return std::unexpected(std::format("cannot complete {} [ {} ] on {} : {},\n{}", title_, priority_string(priority_), "Job", message.what(), to_json()));
+			if (callback1_)
+			{
+				return callback1_();
+			}
+			if (callback2_)
+			{
+				return callback2_(!data_.empty() && data_.front() == 1);
+			}
+			if (callback3_)
+			{
+				if (data_.size() < sizeof(int32_t))
+				{
+					return std::unexpected(std::format("cannot complete {} [ {} ] : missing int payload", title_, priority_string(priority_)));
+				}
+
+				int32_t value;
+				std::memcpy(&value, data_.data(), sizeof(value));
+				return callback3_(little_endian(value));
+			}
+			if (callback4_)
+			{
+				return callback4_(data_);
+			}
+			return working();
 		}
 		catch (const std::exception& message)
 		{
-			return std::unexpected(std::format("cannot complete {} [ {} ] on {} : {},\n{}", title_, priority_string(priority_), "Job", message.what(), to_json()));
+			return std::unexpected(std::format("cannot complete {} [ {} ] on Job : {}", title_, priority_string(priority_), message.what()));
 		}
 		catch (...)
 		{
-			return std::unexpected(std::format("cannot complete {} [ {} ] on {} : unexpected error,\n{}", title_, priority_string(priority_), "Job", to_json()));
+			return std::unexpected(std::format("cannot complete {} [ {} ] on Job : unexpected error", title_, priority_string(priority_)));
 		}
 	}
 } // namespace Thread

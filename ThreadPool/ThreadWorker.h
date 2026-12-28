@@ -2,16 +2,15 @@
 
 #include "JobPriorities.h"
 
-#include <tuple>
-#include <atomic>
+#include <condition_variable>
 #include <expected>
 #include <memory>
+#include <mutex>
+#include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
-#include <future>
-#include <optional>
-#include <condition_variable>
 
 namespace Thread
 {
@@ -35,28 +34,32 @@ namespace Thread
 		auto worker_title(const std::string& title) -> void;
 		auto worker_title(void) -> std::string;
 
-		auto priorities(void) -> const std::vector<JobPriorities>&;
+		auto priorities(void) -> std::vector<JobPriorities>;
 		auto priorities(const std::vector<JobPriorities>& priorities) -> void;
 
 	private:
-		auto run(void) -> void;
-		auto do_run(std::shared_ptr<Job> job) -> bool;
-		auto check_condition(void) -> bool;
-
-		auto has_job(void) -> bool;
+		friend class ThreadPool;
+		auto attach(const std::shared_ptr<JobPool>& pool, bool pause, std::string title) -> bool;
+		auto detach(void) -> void;
+		auto launch(bool deferred) -> std::expected<void, std::string_view>;
+		auto activate(void) -> void;
+		auto request_stop(void) -> void;
+		auto remove_priority(JobPriorities priority) -> bool;
+		auto run(std::stop_token stop) -> void;
+		auto do_run(const std::shared_ptr<Job>& job) -> bool;
 
 	private:
 		std::mutex mutex_;
 
-		std::atomic_bool pause_;
-		std::atomic_bool thread_stop_;
-
-		std::unique_ptr<std::promise<bool>> promise_;
-
+		bool pause_ = false;
+		bool stopping_ = false;
+		bool detaching_ = false;
+		bool deferred_ = false;
 		std::weak_ptr<JobPool> job_pool_;
 		std::string thread_worker_title_;
-		std::condition_variable condition_;
-		std::unique_ptr<std::thread> thread_;
+		std::condition_variable_any condition_;
 		std::vector<JobPriorities> priorities_;
+		// Join before destroying any state used by run().
+		std::jthread thread_;
 	};
 } // namespace Thread

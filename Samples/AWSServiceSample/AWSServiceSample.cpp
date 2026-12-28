@@ -3,13 +3,18 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <format>
 #include <expected>
+#include <algorithm>
+#include <cctype>
 
 #include "Logger.h"
 #include "LogTypes.h"
+#include "Generator.h"
 #include "ArgumentParser.h"
+#include "SampleOptions.h"
 
 #include "AWSS3Client.h"
 #include "AWSSQSPublisher.h"
@@ -41,18 +46,17 @@ std::string object_key_ = "sample.txt";
 
 std::string queue_url_;
 std::string message_ = "Hello from CppToolkit AWSService sample";
+std::string retry_message_;
 std::string message_group_id_; // required for FIFO (*.fifo) queues, leave empty for standard
 std::string message_deduplication_id_;
 int consume_seconds_ = 5;
 bool fail_handler_ = false;
 
-std::string program_folder_;
-
 auto parse_arguments(ArgumentParser& arguments) -> void;
 auto print_help_message() -> void;
 auto make_client_config() -> Aws::Client::ClientConfiguration;
-auto run_s3_demo() -> void;
-auto run_sqs_demo() -> void;
+auto run_s3_demo(void) -> bool;
+auto run_sqs_demo(void) -> bool;
 
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
@@ -63,19 +67,54 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		return 0;
 	}
 
+	if (!Samples::parse_log_levels(arguments, write_console_, write_file_) || !Samples::parse_count(arguments, "--consume_seconds", consume_seconds_))
+	{
+		return 1;
+	}
 	parse_arguments(arguments);
-	program_folder_ = arguments.program_folder();
+
+	if (auto value = arguments.to_string("--fail_handler"))
+	{
+		std::ranges::transform(*value, value->begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+		if (*value != "true" && *value != "false")
+		{
+			std::cerr << "Error: --fail_handler must be true or false.\n";
+			return 1;
+		}
+		fail_handler_ = *value == "true";
+	}
 
 	if (mode_ != "s3" && mode_ != "sqs" && mode_ != "both")
 	{
 		std::cout << "Error: --mode must be one of: s3, sqs, both" << std::endl;
 		print_help_message();
-		return 0;
+		return 1;
+	}
+	const auto blank = [](const std::string& value) { return value.find_first_not_of(" \t\r\n\f\v") == std::string::npos; };
+	if (arguments.to_string("--endpoint") && blank(endpoint_))
+	{
+		std::cerr << "Error: --endpoint requires a URL.\n";
+		return 1;
+	}
+	if ((arguments.to_string("--access_key") || arguments.to_string("--secret_key")) && (blank(access_key_) || blank(secret_key_)))
+	{
+		std::cerr << "Error: --access_key and --secret_key must be provided together.\n";
+		return 1;
+	}
+	if (arguments.to_string("--retry_message") && (blank(retry_message_) || retry_message_ == message_))
+	{
+		std::cerr << "Error: --retry_message requires a distinct previous message body.\n";
+		return 1;
+	}
+	if (blank(region_) || (mode_ != "sqs" && (blank(bucket_) || blank(object_key_))))
+	{
+		std::cerr << "Error: region, S3 bucket and object key must not be empty.\n";
+		return 1;
 	}
 
 	Logger::handle().file_mode(write_file_);
 	Logger::handle().console_mode(write_console_);
-	Logger::handle().log_root(program_folder_);
+	Logger::handle().log_root(arguments.program_folder());
 	Logger::handle().start("AWSServiceSample");
 
 	// The AWS SDK for C++ must be initialised once before any client is used and
@@ -83,15 +122,16 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	// NOT do this for you, so the application owns the lifecycle.
 	Aws::SDKOptions options;
 	Aws::InitAPI(options);
+	bool success = true;
 
 	if (mode_ == "s3" || mode_ == "both")
 	{
-		run_s3_demo();
+		success = run_s3_demo();
 	}
 
 	if (mode_ == "sqs" || mode_ == "both")
 	{
-		run_sqs_demo();
+		success = run_sqs_demo() && success;
 	}
 
 	Aws::ShutdownAPI(options);
@@ -100,7 +140,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	Logger::handle().stop();
 	Logger::destroy();
 
-	return 0;
+	return success ? 0 : 1;
 }
 
 auto make_client_config() -> Aws::Client::ClientConfiguration
@@ -110,20 +150,18 @@ auto make_client_config() -> Aws::Client::ClientConfiguration
 
 	if (!endpoint_.empty())
 	{
-		// LocalStack / custom S3-compatible endpoints speak plain HTTP and use a
-		// self-signed (or no) certificate, so disable TLS verification here.
 		config.endpointOverride = endpoint_.c_str();
-		config.scheme = Aws::Http::Scheme::HTTP;
-		config.verifySSL = false;
+		if (endpoint_.starts_with("http://"))
+		{
+			config.scheme = Aws::Http::Scheme::HTTP;
+		}
 	}
 
 	return config;
 }
 
-auto run_s3_demo() -> void
+static auto transfer_s3_object(const std::filesystem::path& directory) -> bool
 {
-	Logger::handle().write(LogTypes::Information, "=== S3 demo ===");
-
 	auto config = make_client_config();
 
 	// With explicit keys use the credential-based constructor; otherwise fall back
@@ -146,7 +184,7 @@ auto run_s3_demo() -> void
 	if (!exists)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("bucket_exists failed: {}", exists.error()));
-		return;
+		return false;
 	}
 	if (!exists.value())
 	{
@@ -154,26 +192,43 @@ auto run_s3_demo() -> void
 		if (!created)
 		{
 			Logger::handle().write(LogTypes::Error, std::format("create_bucket failed: {}", created.error()));
-			return;
+			return false;
 		}
 		Logger::handle().write(LogTypes::Information, std::format("bucket created: {}", bucket_));
 	}
 	else
 	{
 		Logger::handle().write(LogTypes::Information, std::format("bucket already exists: {}", bucket_));
+		auto present = s3->file_exists(bucket, key);
+		if (!present)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("file_exists failed: {}", present.error()));
+			return false;
+		}
+		if (*present)
+		{
+			Logger::handle().write(LogTypes::Error, "S3 sample will not overwrite an existing object.");
+			return false;
+		}
 	}
 
-	const std::string upload_path = std::format("{}/aws_sample_upload.txt", program_folder_);
+	const auto upload_path = (directory / "upload.txt").string();
 	{
 		std::ofstream out(upload_path, std::ios::out | std::ios::binary | std::ios::trunc);
 		out << "CppToolkit AWSService S3 sample payload\n";
+		out.close();
+		if (!out)
+		{
+			Logger::handle().write(LogTypes::Error, "cannot write S3 sample payload");
+			return false;
+		}
 	}
 
 	auto uploaded = s3->upload_file(bucket, key, Aws::String(upload_path.c_str()));
 	if (!uploaded)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("upload_file failed: {}", uploaded.error()));
-		return;
+		return false;
 	}
 	Logger::handle().write(LogTypes::Information, std::format("uploaded: {} -> s3://{}/{}", upload_path, bucket_, object_key_));
 
@@ -190,7 +245,7 @@ auto run_s3_demo() -> void
 		}
 	}
 
-	const std::string download_path = std::format("{}/aws_sample_download.txt", program_folder_);
+	const auto download_path = (directory / "download.txt").string();
 	auto downloaded = s3->download_file(bucket, key, Aws::String(download_path.c_str()));
 	if (!downloaded)
 	{
@@ -208,7 +263,7 @@ auto run_s3_demo() -> void
 	}
 	else
 	{
-		Logger::handle().write(LogTypes::Information, std::format("presigned GET url (1h): {}", url.value()));
+		Logger::handle().write(LogTypes::Information, "presigned GET url (1h): generated");
 	}
 
 	auto deleted = s3->delete_file(bucket, key);
@@ -220,16 +275,38 @@ auto run_s3_demo() -> void
 	{
 		Logger::handle().write(LogTypes::Information, std::format("deleted object: {}", object_key_));
 	}
+	return files && downloaded && url && deleted;
 }
 
-auto run_sqs_demo() -> void
+auto run_s3_demo(void) -> bool
+{
+	Logger::handle().write(LogTypes::Information, "=== S3 demo ===");
+	std::error_code error;
+	const auto directory = std::filesystem::temp_directory_path(error) / ("cpptoolkit_s3_" + Generator::guid());
+	if (error || !std::filesystem::create_directory(directory, error))
+	{
+		Logger::handle().write(LogTypes::Error, "cannot create temporary S3 sample directory");
+		return false;
+	}
+
+	const auto success = transfer_s3_object(directory);
+	std::filesystem::remove_all(directory, error);
+	if (error)
+	{
+		Logger::handle().write(LogTypes::Error, std::format("cannot remove temporary S3 sample directory: {}", error.message()));
+		return false;
+	}
+	return success;
+}
+
+auto run_sqs_demo(void) -> bool
 {
 	Logger::handle().write(LogTypes::Information, "=== SQS demo ===");
 
 	if (queue_url_.empty())
 	{
 		Logger::handle().write(LogTypes::Error, "SQS demo skipped: --queue_url is required.");
-		return;
+		return mode_ == "both";
 	}
 
 	auto config = make_client_config();
@@ -251,6 +328,7 @@ auto run_sqs_demo() -> void
 	if (!sent)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("send_message failed: {}", sent.error()));
+		return false;
 	}
 	else
 	{
@@ -261,8 +339,10 @@ auto run_sqs_demo() -> void
 	AWSSQSConsumerConfig consume_config;
 	consume_config.wait_time_seconds = 2; // short long-poll so the run window stays responsive
 	consume_config.visibility_timeout = 30;
-	consume_config.max_number_of_messages = 5;
+	consume_config.max_number_of_messages = 1;
 
+	bool received = false;
+	bool retried = false;
 	std::unique_ptr<AWSSQSConsumer> consumer;
 	if (!access_key_.empty())
 	{
@@ -277,8 +357,20 @@ auto run_sqs_demo() -> void
 	// Returning {} deletes the message; std::unexpected keeps it for redelivery.
 	// A message left unfinished when the consumer stops becomes visible to other consumers at once.
 	auto handler_registered = consumer->register_consume_handler(
-		[](const std::string& body) -> std::expected<void, std::string>
+		[&received, &retried](const std::string& body) -> std::expected<void, std::string>
 		{
+			if (body == message_)
+			{
+				received = true;
+			}
+			else if (!retry_message_.empty() && body == retry_message_)
+			{
+				retried = true;
+			}
+			else
+			{
+				return std::unexpected("unrelated message left for redelivery");
+			}
 			Logger::handle().write(LogTypes::Information, std::format("[consumer] received: {}", body));
 			if (fail_handler_)
 			{
@@ -289,14 +381,14 @@ auto run_sqs_demo() -> void
 	if (!handler_registered)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("register_consume_handler failed: {}", handler_registered.error()));
-		return;
+		return false;
 	}
 
 	auto started = consumer->start();
 	if (!started)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("consumer start failed: {}", started.error()));
-		return;
+		return false;
 	}
 
 	auto consuming = consumer->start_consume();
@@ -304,7 +396,7 @@ auto run_sqs_demo() -> void
 	{
 		Logger::handle().write(LogTypes::Error, std::format("start_consume failed: {}", consuming.error()));
 		consumer->stop();
-		return;
+		return false;
 	}
 
 	Logger::handle().write(LogTypes::Information, std::format("consuming for {} seconds...", consume_seconds_));
@@ -317,35 +409,17 @@ auto run_sqs_demo() -> void
 	}
 	consumer->stop();
 
+	if (!received || (!retry_message_.empty() && !retried))
+	{
+		Logger::handle().write(LogTypes::Error, "SQS sample message was not received.");
+		return false;
+	}
 	Logger::handle().write(LogTypes::Information, "SQS demo finished.");
+	return stopped.has_value();
 }
 
 auto parse_arguments(ArgumentParser& arguments) -> void
 {
-	auto int_target = arguments.to_int("--write_console_log");
-	if (int_target != std::nullopt)
-	{
-		write_console_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--write_file_log");
-	if (int_target != std::nullopt)
-	{
-		write_file_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--consume_seconds");
-	if (int_target != std::nullopt)
-	{
-		consume_seconds_ = int_target.value();
-	}
-
-	auto bool_target = arguments.to_bool("--fail_handler");
-	if (bool_target != std::nullopt)
-	{
-		fail_handler_ = bool_target.value();
-	}
-
 	auto string_target = arguments.to_string("--access_key");
 	if (string_target != std::nullopt)
 	{
@@ -405,6 +479,7 @@ auto parse_arguments(ArgumentParser& arguments) -> void
 	{
 		message_group_id_ = string_target.value();
 	}
+	retry_message_ = arguments.to_string("--retry_message").value_or("");
 
 	string_target = arguments.to_string("--message_deduplication_id");
 	if (string_target != std::nullopt)
@@ -427,6 +502,7 @@ auto print_help_message() -> void
 	std::cout << "  --object_key <key>            S3 object key (default: sample.txt)" << std::endl;
 	std::cout << "  --queue_url <url>             SQS queue URL (required for sqs mode)" << std::endl;
 	std::cout << "  --message <text>              SQS message body" << std::endl;
+	std::cout << "  --retry_message <text>        Also consume this previously failed message body" << std::endl;
 	std::cout << "  --message_group_id <id>       SQS message group id (required for FIFO queues)" << std::endl;
 	std::cout << "  --message_deduplication_id <id> SQS dedup id (FIFO without content-based dedup)" << std::endl;
 	std::cout << "  --consume_seconds <n>         Seconds to consume before stopping (default: 5)" << std::endl;

@@ -9,67 +9,76 @@ using namespace Thread;
 namespace AWSService
 {
 
-	AWSSQSBase::AWSSQSBase(const Aws::Client::ClientConfiguration& config)
-		: sqs_client_(config), client_config_(config), thread_pool_(nullptr), stop_future_(std::nullopt), handler_(nullptr)
-	{
-	}
+	AWSSQSBase::AWSSQSBase(const Aws::Client::ClientConfiguration& config) : sqs_client_(config), client_config_(config) {}
 
 	AWSSQSBase::AWSSQSBase(const std::string& access_key_id, const std::string& secret_key, const std::string& target_region)
-		: credentials_(access_key_id, secret_key), client_config_(), thread_pool_(nullptr), stop_future_(std::nullopt), handler_(nullptr)
+		: credentials_(access_key_id, secret_key), client_config_()
 	{
 		client_config_.region = target_region;
 		sqs_client_ = Aws::SQS::SQSClient(credentials_, nullptr, client_config_);
 	}
 
 	AWSSQSBase::AWSSQSBase(const std::string& access_key_id, const std::string& secret_key, const Aws::Client::ClientConfiguration& config)
-		: credentials_(access_key_id, secret_key), client_config_(config), thread_pool_(nullptr), stop_future_(std::nullopt), handler_(nullptr)
+		: credentials_(access_key_id, secret_key), client_config_(config)
 	{
 		sqs_client_ = Aws::SQS::SQSClient(credentials_, nullptr, client_config_);
 	}
 
-	AWSSQSBase::~AWSSQSBase() {}
+	AWSSQSBase::~AWSSQSBase() { stop(); }
 
-	auto AWSSQSBase::sqs_url() -> std::string { return sqs_url_; }
+	auto AWSSQSBase::sqs_url() -> std::string
+	{
+		std::scoped_lock lock(state_mutex_);
+		return sqs_url_;
+	}
 
-	auto AWSSQSBase::sqs_url(const std::string& sqs_url) -> void { sqs_url_ = sqs_url; }
+	auto AWSSQSBase::sqs_url(const std::string& sqs_url) -> void
+	{
+		std::scoped_lock lock(state_mutex_);
+		sqs_url_ = sqs_url;
+	}
 
 	auto AWSSQSBase::start() -> std::expected<void, std::string>
 	{
-		stop();
+		std::scoped_lock lifecycle_lock(lifecycle_mutex_);
+		if (auto stopped = destroy_thread_pool(); !stopped)
+		{
+			return stopped;
+		}
 
+		std::promise<void> completion;
+		auto future = completion.get_future().share();
+		std::scoped_lock lock(state_mutex_);
 		auto created = create_thread_pool();
 		if (!created)
 		{
 			return std::unexpected(created.error());
 		}
 
-		return thread_pool_->start();
-	}
-
-	auto AWSSQSBase::stop() -> void
-	{
-		destroy_thread_pool();
-
-		if (stop_future_ != std::nullopt)
+		auto pool = std::move(thread_pool_);
+		auto started = pool->start();
+		if (!started)
 		{
-			stop_promise_.set_value();
+			return started;
 		}
+
+		thread_pool_ = std::move(pool);
+		stop_promise_ = std::move(completion);
+		stop_future_ = std::move(future);
+		return {};
 	}
+
+	auto AWSSQSBase::stop() -> void { basic_stop_message(); }
 
 	auto AWSSQSBase::wait_stop() -> std::expected<void, std::string>
 	{
-		// TODO
-		// not used? then remove this function
-
-		if (stop_future_ != std::nullopt)
+		std::unique_lock lock(state_mutex_);
+		auto stopped = stop_future_;
+		lock.unlock();
+		if (stopped.valid())
 		{
-			return std::unexpected("already created future for wait stop");
+			stopped.wait();
 		}
-
-		stop_future_ = stop_promise_.get_future();
-		stop_future_.value().wait();
-		stop_future_.reset();
-
 		return {};
 	}
 
@@ -142,6 +151,11 @@ namespace AWSService
 
 		for (const auto& message : messages)
 		{
+			// Keep the rest of the batch visible to the next consumer after shutdown.
+			if (poll_stop_.stop_requested())
+			{
+				break;
+			}
 			const auto& body = message.GetBody();
 			std::string message_body(body.data(), body.size());
 
@@ -171,6 +185,7 @@ namespace AWSService
 			auto delete_response = sqs_client_.DeleteMessage(delete_request);
 			if (!delete_response.IsSuccess())
 			{
+				consume_result_ = std::unexpected("failed to delete one or more SQS messages");
 				return std::unexpected(std::string(delete_response.GetError().GetMessage().c_str()));
 			}
 			std::erase_if(unfinished_receipts_, [&message](const auto& receipt) { return receipt.first == message.GetReceiptHandle(); });
@@ -235,51 +250,50 @@ namespace AWSService
 
 	auto AWSSQSBase::basic_stop_message() -> std::expected<void, std::string>
 	{
-		if (thread_pool_ == nullptr)
-		{
-			return std::unexpected("thread pool is nullptr");
-		}
-
-		return thread_pool_->stop();
+		std::scoped_lock lifecycle_lock(lifecycle_mutex_);
+		return destroy_thread_pool();
 	}
 
 	auto AWSSQSBase::create_thread_pool() -> std::expected<void, std::string>
 	{
-		auto destroyed = destroy_thread_pool();
-		if (!destroyed)
-		{
-			return std::unexpected(destroyed.error());
-		}
-
 		try
 		{
-			thread_pool_ = std::make_unique<ThreadPool>();
+			auto pool = std::make_unique<ThreadPool>();
+			pool->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
+			thread_pool_ = std::move(pool);
 		}
 		catch (const std::exception& e)
 		{
 			return std::unexpected(std::format("[SQSConsumer]Failed to create thread pool: {}", e.what()));
 		}
 
-		thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
-
 		return {};
 	}
 
 	auto AWSSQSBase::destroy_thread_pool() -> std::expected<void, std::string>
 	{
+		std::unique_lock lock(state_mutex_);
 		if (thread_pool_ == nullptr)
 		{
 			return {};
 		}
 
+		// Prevent new jobs while the loop exits. Its handler can still query consumer state.
+		stopping_ = true;
+		poll_stop_.request_stop();
+		lock.unlock();
+
 		auto stopped = thread_pool_->stop();
 		if (!stopped)
 		{
-			return std::unexpected(stopped.error());
+			return stopped;
 		}
 
+		lock.lock();
 		thread_pool_.reset();
-
-		return {};
+		poll_stop_ = std::stop_source{ std::nostopstate };
+		stopping_ = false;
+		stop_promise_.set_value();
+		return std::exchange(consume_result_, {});
 	}
 } // namespace AWSService

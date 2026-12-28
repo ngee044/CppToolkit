@@ -8,7 +8,6 @@
 #include <aws/core/client/ClientConfiguration.h>
 #include <aws/sqs/SQSClient.h>
 
-#include <atomic>
 #include <expected>
 #include <functional>
 #include <string>
@@ -18,7 +17,7 @@ namespace AWSService
 
 	struct AWSSQSConsumerConfig
 	{
-		int wait_time_seconds = 30;
+		int wait_time_seconds = 20;
 		int visibility_timeout = 300;
 		int max_number_of_messages = 0;
 	};
@@ -35,15 +34,17 @@ namespace AWSService
 					   const std::string& secret_key,
 					   const Aws::Client::ClientConfiguration& config,
 					   const AWSSQSConsumerConfig& consume_config = {});
-		~AWSSQSConsumer();
+		~AWSSQSConsumer() override;
 
 		auto register_consume_handler(std::function<std::expected<void, std::string>(const std::string&)> handler) -> std::expected<void, std::string>;
 		auto start_consume() -> std::expected<void, std::string>;
 		auto stop_consume() -> std::expected<void, std::string>;
 		auto is_running() const -> bool;
 
+	protected:
+		auto poll_messages(const Aws::String& queue_url, std::stop_token stop) -> std::expected<void, std::string>;
+
 	private:
 		AWSSQSConsumerConfig consume_config_;
-		std::atomic<bool> is_running_;
 	};
 } // namespace AWSService

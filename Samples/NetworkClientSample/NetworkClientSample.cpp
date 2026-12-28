@@ -5,23 +5,26 @@
 #include <iostream>
 
 #include "ArgumentParser.h"
+#include "SampleOptions.h"
 #include "Converter.h"
 #include "Logger.h"
 #include "NetworkClient.h"
 
 #include <expected>
+#include <filesystem>
 #include <format>
 
 #include <memory>
-#include <signal.h>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <boost/asio/signal_set.hpp>
 #include <string>
 
 using namespace Network;
 using namespace Utilities;
 
-auto register_signal(void) -> void;
-auto signal_callback(int32_t signum) -> void;
-auto parse_arguments(ArgumentParser& arguments) -> void;
+auto parse_arguments(const ArgumentParser& arguments) -> bool;
 
 std::shared_ptr<NetworkClient> client_ = nullptr;
 
@@ -40,13 +43,15 @@ uint16_t normal_priority_count_ = 3;
 uint16_t low_priority_count_ = 3;
 uint16_t write_interval_ = 1000;
 
-bool kill_signal = false;
 bool pong_enable_ = true;
 
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
 	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
+	if (!parse_arguments(arguments))
+	{
+		return 1;
+	}
 
 	Logger::handle().file_mode(write_file_);
 	Logger::handle().console_mode(write_console_);
@@ -55,16 +60,19 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 	Logger::handle().start("NetworkClientSample");
 
-	register_signal();
+	boost::asio::io_context control;
+	boost::asio::signal_set signals(control, SIGINT, SIGTERM);
+	std::atomic_bool exit_requested{ false };
+	signals.async_wait([&](const boost::system::error_code&, int) { exit_requested = true; });
 
-	while (true)
+	while (!exit_requested)
 	{
 		client_ = std::make_shared<NetworkClient>("SampleClient", high_priority_count_, normal_priority_count_, low_priority_count_);
 
 		client_->register_key("test_key");
-        client_->auto_pong(pong_enable_);
+		client_->auto_pong(pong_enable_);
 		client_->received_connection_callback(
-			[](bool condition, bool by_itself) -> std::expected<void, std::string>
+			[&](bool condition, bool by_itself) -> std::expected<void, std::string>
 			{
 				if (client_ == nullptr)
 				{
@@ -75,12 +83,11 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 				if (!condition)
 				{
-					kill_signal = by_itself;
-
-					if (!by_itself)
+					if (by_itself)
 					{
-						client_->stop();
+						exit_requested = true;
 					}
+					control.stop();
 
 					return std::unexpected("client has no connection");
 				}
@@ -112,18 +119,23 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		client_->received_file_callback(
 			[](const std::string& message, const std::vector<uint8_t>& file_path) -> std::expected<void, std::string>
 			{
+				std::error_code error;
+				std::filesystem::remove(Converter::to_string(file_path), error);
+				if (error)
+				{
+					Logger::handle().write(LogTypes::Warning, std::format("cannot remove received file: {}", error.message()));
+				}
 				if (client_ == nullptr)
 				{
 					return std::unexpected("client has no handle");
 				}
 
-				Logger::handle().write(LogTypes::Information, std::format("received_binary: {}", message));
+				Logger::handle().write(LogTypes::Information, std::format("received_file: {}", message));
 
 				return client_->send_message(message);
 			});
 		client_->received_files_callback(
-			[](const std::vector<std::string>& failures,
-			   const std::vector<std::pair<std::string, std::string>>& successes) -> std::expected<void, std::string>
+			[](const std::vector<std::string>& failures, const std::vector<std::pair<std::string, std::string>>& successes) -> std::expected<void, std::string>
 			{
 				if (client_ == nullptr)
 				{
@@ -135,26 +147,18 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 		if (client_->start(server_ip_, server_port_, buffer_size_))
 		{
-			client_->wait_stop();
-
-			client_->received_connection_callback(nullptr);
-			client_->received_message_callback(nullptr);
-			client_->received_binary_callback(nullptr);
-			client_->received_file_callback(nullptr);
-			client_->received_files_callback(nullptr);
-			client_.reset();
-
-			if (kill_signal)
-			{
-				break;
-			}
+			// Join the workers on the main thread, including after a remote disconnect.
+			control.run();
+			client_->stop();
+			control.restart();
 		}
 
 		client_.reset();
-
-		Logger::handle().write(LogTypes::Error, std::format("cannot connect to server : {}:{}", server_ip_, server_port_));
-
-		std::this_thread::sleep_for(std::chrono::seconds(1));
+		if (!exit_requested)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("cannot connect to server : {}:{}", server_ip_, server_port_));
+			control.run_for(std::chrono::seconds(1));
+		}
 	}
 
 	Logger::handle().stop();
@@ -163,93 +167,22 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	return 0;
 }
 
-auto register_signal(void) -> void
+auto parse_arguments(const ArgumentParser& arguments) -> bool
 {
-	signal(SIGINT, signal_callback);
-	signal(SIGILL, signal_callback);
-	signal(SIGABRT, signal_callback);
-	signal(SIGFPE, signal_callback);
-	signal(SIGSEGV, signal_callback);
-	signal(SIGTERM, signal_callback);
-}
-
-auto deregister_signal(void) -> void
-{
-	signal(SIGINT, nullptr);
-	signal(SIGILL, nullptr);
-	signal(SIGABRT, nullptr);
-	signal(SIGFPE, nullptr);
-	signal(SIGSEGV, nullptr);
-	signal(SIGTERM, nullptr);
-}
-
-auto signal_callback(int32_t signum) -> void
-{
-	deregister_signal();
-
-	kill_signal = true;
-
-	if (client_ == nullptr)
+	if (arguments.to_string("--server_port"))
 	{
-		return;
+		server_port_ = arguments.to_ushort("--server_port").value_or(0);
+	}
+	if (!server_port_)
+	{
+		std::cerr << "--server_port must be an integer from 1 to 65535.\n";
+		return false;
 	}
 
-	client_->stop();
-}
+	server_ip_ = arguments.to_string("--server_ip").value_or(server_ip_);
+	pong_enable_ = arguments.to_bool("--pong_enable").value_or(pong_enable_);
 
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-	auto string_target = arguments.to_string("--server_ip");
-	if (string_target != std::nullopt)
-	{
-		server_ip_ = string_target.value();
-	}
-
-	auto ushort_target = arguments.to_ushort("--server_port");
-	if (ushort_target != std::nullopt)
-	{
-		server_port_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--high_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		high_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--normal_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		normal_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--low_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		low_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--write_interval");
-	if (ushort_target != std::nullopt)
-	{
-		write_interval_ = ushort_target.value();
-	}
-
-	auto int_target = arguments.to_int("--write_console_log");
-	if (int_target != std::nullopt)
-	{
-		write_console_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--write_file_log");
-	if (int_target != std::nullopt)
-	{
-		write_file_ = (LogTypes)int_target.value();
-	}
-
-    auto bool_target = arguments.to_bool("--pong_enable");
-    if (bool_target != std::nullopt)
-    {
-        pong_enable_ = bool_target.value();
-    }
+	return Samples::parse_log_levels(arguments, write_console_, write_file_) && Samples::parse_count(arguments, "--high_priority_count", high_priority_count_)
+		   && Samples::parse_count(arguments, "--normal_priority_count", normal_priority_count_)
+		   && Samples::parse_count(arguments, "--low_priority_count", low_priority_count_) && Samples::parse_count(arguments, "--write_interval", write_interval_);
 }

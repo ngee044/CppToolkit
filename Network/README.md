@@ -63,7 +63,7 @@ class DataHandler {
 	# alive(void) bool
 	# strand(void) shared_ptr~strand~
 
-	# create_thread_pool(const string&) void
+	# create_thread_pool(const string&) expected~void, string~
 	# thread_pool(void) shared_ptr~Thread::ThreadPool~
 	# destroy_thread_pool(void) void
 
@@ -84,28 +84,32 @@ class DataHandler {
 	# disconnected(bool)* void
 	# received_data(DataModes, const vector~uint8_t~&)* expected~void, string~
 
-	- create_receiving_buffers(size_t) void
-	- destroy_receiving_buffers(void) void
+	# finish_handshake(ConnectConditions) bool
+	# handle_file(const vector~uint8_t~&, FileManager&, callback) expected~void, string~
+	- read_exactly(size_t, function) void
 
-	- compress_message(const vector~uint8_t~&) expected~void, string~
+	- encode_frame(DataModes, const vector~uint8_t~&) expected~vector~uint8_t~, string~
+	- enqueue_frame(const shared_ptr~ThreadPool~&, DataModes, const vector~uint8_t~&, const vector~shared_ptr~Job~~&) expected~void, string~
 	- decompress_message(const vector~uint8_t~&) expected~void, string~
 
 	# mutex mutex_
+	# mutex io_completion_mutex_
 
 	- string id_
 	- string sub_id_
 	- size_t buffer_size_
-	- ConnectConditions condition_
+	- atomic~ConnectConditions~ condition_
 	- uint16_t high_priority_count_
 	- uint16_t normal_priority_count_
 	- uint16_t low_priority_count_
 
 	- shared_ptr~Thread::ThreadPool~ thread_pool_
+	- size_t pending_file_results_
 	- shared_ptr~socket~ socket_
 	- shared_ptr~strand~ strand_
 	- weak_ptr~void~ self_guard_
 
-	- uint8_t* receiving_buffers_
+	- shared_ptr~uint8_t[]~ receiving_buffers_
 	- vector~uint8_t~ start_code_tag_
 	- vector~uint8_t~ end_code_tag_
 	- vector~uint8_t~ received_data_
@@ -135,11 +139,11 @@ class NetworkClient {
 	# received_data(DataModes, const vector~uint8_t~&) expected~void, string~
 	# request_connection(void) void
 
-	- create_io_context(void) void
+	- create_io_context(void) expected~void, string~
 	- destroy_io_context(void) void
 
 	- create_socket(const string&, uint16_t) bool
-	- run(void) expected~void, string~
+	# run(void) expected~void, string~
 
 	- received_connection(const vector~uint8_t~&) expected~void, string~
 	- received_binary(const vector~uint8_t~&) expected~void, string~
@@ -155,8 +159,10 @@ class NetworkClient {
 	- shared_ptr~io_context~ io_context_
 	- map~DataModes, const function~expected~void, string~(const vector~uint8_t~&)~~ message_handlers_
 
-	- future~bool~ future_status_
-	- unique_ptr~promise~bool~~ promise_status_
+	- mutex start_mutex_
+	- condition_variable stop_condition_
+	- bool waiting_for_stop_
+	- bool tearing_down_
 
 	- function~expected~void, string~(bool, bool)~ received_connection_callback_
 	- function~expected~void, string~(const string&)~ received_message_callback_
@@ -201,8 +207,9 @@ class NetworkSession {
 
 	- response_connection(bool) expected~void, string~
 	- start_heartbeat(void) void
-	- stop_heartbeat(void) void
 
+	- mutex connection_event_mutex_
+	- bool server_managed_
 	- SessionId session_id_
 	- SessionState state_
 	- string server_id_
@@ -219,7 +226,6 @@ class NetworkSession {
 	- shared_ptr~steady_timer~ heartbeat_timer_
 
 	- time_point last_pong_at_
-	- uint32_t missed_heartbeats_
 	- uint32_t max_missed_heartbeats_
 
 	- function~expected~void, string~(const vector~uint8_t~&)~ received_connection_callback_
@@ -267,19 +273,18 @@ class NetworkServer {
 	# received_file(const string&, const string&, const string&, const vector~uint8_t~&) expected~void, string~
 	# received_files(const string&, const string&, const vector~string~&, const vector~pair~string, string~~&) expected~void, string~
 
-	- create_io_context(uint16_t) bool
+	- create_io_context(uint16_t) expected~void, string~
 	- destroy_io_context(void) void
 
-	- create_thread_pool(void) void
+	- create_thread_pool(void) expected~void, string~
 	- destroy_thread_pool(void) void
 
-	- drop_sessions(void) void
-
-	- start_main_job(void) void
+	- remove_sessions(function) size_t
+	- send_to_sessions(const string&, const string&, function) expected~void, string~
 
 	- wait_connection(void) void
 	- received_connection_handler(const vector~uint8_t~&) expected~void, string~
-	- run(void) expected~void, string~
+	# run(void) expected~void, string~
 
 	- start_maintenance_job(void) void
 	- stop_maintenance_job(void) void
@@ -298,9 +303,11 @@ class NetworkServer {
 
 	- mutex mutex_
 	- vector~shared_ptr~NetworkSession~~ sessions_
+	- size_t pending_removals_
 
-	- future~bool~ future_status_
-	- unique_ptr~promise~bool~~ promise_status_
+	- condition_variable stop_condition_
+	- bool waiting_for_stop_
+	- bool tearing_down_
 
 	- shared_ptr~Thread::ThreadPool~ thread_pool_
 	- shared_ptr~io_context~ io_context_
@@ -357,6 +364,7 @@ class ConnectionJob{
 class FileSendingJob{
 	+ FileSendingJob(const vector~uint8_t~&, const function~expected~void, string~(DataModes, const vector~uint8_t~&)~&)
 	+ ~FileSendingJob(void)*
+	- make_packet(guid, index, message, contents) vector~uint8_t~
 
 	- working(void) expected~void, string~
 
@@ -378,318 +386,39 @@ ConnectConditions o-- NetworkServer
 NetworkServer --o NetworkSession
 ```
 
-NetworkServer 사용법
-``` C++
-#include <iostream>
+다이어그램은 암호화 옵션을 끈 구성입니다. `USE_ENCRYPT_LIBS=ON`에서는 [NetworkSession 생성자](NetworkSession.h)의 두 번째 인자로 `bool encrypt`를 전달합니다. `DataHandler`를 상속한 코드는 `create_thread_pool()`의 반환형이 `std::expected<void, std::string>`으로 변경되었으므로 라이브러리와 함께 다시 빌드하고 기동 결과를 확인하세요.
 
-#include "Logger.h"
-#include "Converter.h"
-#include "NetworkServer.h"
-#include "ArgumentParser.h"
+## 서버와 클라이언트 실행
 
-#include <format>
+저장소 루트에서 `./build.sh`를 실행한 뒤 두 터미널에서 각각 아래 명령을 실행합니다.
 
-#include <memory>
-#include <string>
-#include <signal.h>
-
-using namespace Network;
-using namespace Utilities;
-
-auto register_signal(void) -> void;
-auto signal_callback(int32_t signum) -> void;
-bool received_connection(const std::string& id, const std::string& sub_id, const bool& condition);
-bool received_message(const std::string& id, const std::string& sub_id, const std::string& message);
-auto parse_arguments(ArgumentParser& arguments) -> void;
-
-std::shared_ptr<NetworkServer> server_ = nullptr;
-
-bool write_file_ = false;
-bool write_console_ = true;
-LogTypes type_ = LogTypes::Information;
-uint16_t server_port_ = 9876;
-uint16_t high_priority_count_ = 3;
-uint16_t normal_priority_count_ = 3;
-uint16_t low_priority_count_ = 3;
-
-auto main(int32_t argc, char* argv[]) -> int32_t
-{
-	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
-
-	Logger::handle().target_type(type_);
-	Logger::handle().file_mode(write_file_);
-	Logger::handle().console_mode(write_console_);
-	Logger::handle().log_root(arguments.program_folder());
-
-	Logger::handle().start("NetworkServerSample");
-
-	register_signal();
-
-	server_ = std::make_shared<NetworkServer>("SampleServer", high_priority_count_, normal_priority_count_, low_priority_count_);
-	server_->received_connection_callback(&received_connection);
-	server_->received_message_callback(&received_message);
-
-	server_->start(server_port_);
-	server_->wait_stop();
-	server_.reset();
-
-	Logger::handle().stop();
-	Logger::destroy();
-
-	return 0;
-}
-
-auto register_signal(void) -> void
-{
-	signal(SIGINT, signal_callback);
-	signal(SIGILL, signal_callback);
-	signal(SIGABRT, signal_callback);
-	signal(SIGFPE, signal_callback);
-	signal(SIGSEGV, signal_callback);
-	signal(SIGTERM, signal_callback);
-}
-
-auto signal_callback(int32_t signum) -> void
-{
-	if (server_ == nullptr)
-	{
-		return;
-	}
-
-	server_->stop();
-}
-
-bool received_connection(const std::string& id, const std::string& sub_id, const bool& condition)
-{
-	if (server_ == nullptr)
-	{
-		return false;
-	}
-
-	Logger::handle().write(LogTypes::Information, std::format("received condition message from NetworkClientSample : [{}:{}] => {}", id, sub_id, condition));
-
-	return true;
-}
-
-bool received_message(const std::string& id, const std::string& sub_id, const std::string& message)
-{
-	if (server_ == nullptr)
-	{
-		return false;
-	}
-
-	return server_->send_message(message, id, sub_id);
-}
-
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-	auto ushort_target = arguments.to_ushort("--server_port");
-	if (ushort_target != std::nullopt)
-	{
-		server_port_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--high_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		high_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--normal_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		normal_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--low_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		low_priority_count_ = ushort_target.value();
-	}
-
-	auto int_target = arguments.to_int("--logging_level");
-	if (int_target != std::nullopt)
-	{
-		type_ = (LogTypes)int_target.value();
-	}
-
-	auto bool_target = arguments.to_bool("--write_console_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_console_ = bool_target.value();
-	}
-
-	bool_target = arguments.to_bool("--write_file_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_file_ = bool_target.value();
-	}
-}
+```bash
+./build/bin/NetworkServerSample --server_port 9090
 ```
 
-NetworkClient 사용법
-``` C++
-#include <iostream>
-
-#include "Logger.h"
-#include "Converter.h"
-#include "NetworkClient.h"
-#include "ArgumentParser.h"
-
-#include <format>
-
-#include <memory>
-#include <string>
-#include <signal.h>
-
-using namespace Network;
-using namespace Utilities;
-
-auto register_signal(void) -> void;
-auto signal_callback(int32_t signum) -> void;
-bool received_connection(const bool& condition);
-bool received_message(const std::string& message);
-auto parse_arguments(ArgumentParser& arguments) -> void;
-
-std::shared_ptr<NetworkClient> client_ = nullptr;
-
-bool write_file_ = false;
-bool write_console_ = true;
-LogTypes type_ = LogTypes::Information;
-std::string server_ip_ = "127.0.0.1";
-uint16_t server_port_ = 9876;
-uint16_t high_priority_count_ = 3;
-uint16_t normal_priority_count_ = 3;
-uint16_t low_priority_count_ = 3;
-
-auto main(int32_t argc, char* argv[]) -> int32_t
-{
-	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
-
-	Logger::handle().target_type(type_);
-	Logger::handle().file_mode(write_file_);
-	Logger::handle().console_mode(write_console_);
-	Logger::handle().log_root(arguments.program_folder());
-
-	Logger::handle().start("NetworkClientSample");
-
-	register_signal();
-
-	client_ = std::make_shared<NetworkClient>("SampleClient", high_priority_count_, normal_priority_count_, low_priority_count_);
-	client_->received_connection_callback(&received_connection);
-	client_->received_message_callback(&received_message);
-
-	client_->start(server_ip_, server_port_);
-	client_->wait_stop();
-	client_.reset();
-
-	Logger::handle().stop();
-	Logger::destroy();
-
-	return 0;
-}
-
-auto register_signal(void) -> void
-{
-	signal(SIGINT, signal_callback);
-	signal(SIGILL, signal_callback);
-	signal(SIGABRT, signal_callback);
-	signal(SIGFPE, signal_callback);
-	signal(SIGSEGV, signal_callback);
-	signal(SIGTERM, signal_callback);
-}
-
-auto signal_callback(int32_t signum) -> void
-{
-	if (client_ == nullptr)
-	{
-		return;
-	}
-
-	client_->stop();
-}
-
-bool received_connection(const bool& condition)
-{
-	if (client_ == nullptr)
-	{
-		return false;
-	}
-
-	Logger::handle().write(LogTypes::Information, std::format("received condition of connection : {}", condition));
-
-	if (!condition)
-	{
-		client_->stop();
-
-		return false;
-	}
-
-	return client_->send_message("echo");
-}
-
-bool received_message(const std::string& message)
-{
-	if (client_ == nullptr)
-	{
-		return false;
-	}
-
-	Logger::handle().write(LogTypes::Information, std::format("received_message: {}", message));
-
-	return client_->send_message(message);
-}
-
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-	auto string_target = arguments.to_string("--server_ip");
-	if (string_target != std::nullopt)
-	{
-		server_ip_ = string_target.value();
-	}
-
-	auto ushort_target = arguments.to_ushort("--server_port");
-	if (ushort_target != std::nullopt)
-	{
-		server_port_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--high_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		high_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--normal_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		normal_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--low_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		low_priority_count_ = ushort_target.value();
-	}
-
-	auto int_target = arguments.to_int("--logging_level");
-	if (int_target != std::nullopt)
-	{
-		type_ = (LogTypes)int_target.value();
-	}
-
-	auto bool_target = arguments.to_bool("--write_console_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_console_ = bool_target.value();
-	}
-
-	bool_target = arguments.to_bool("--write_file_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_file_ = bool_target.value();
-	}
-}
+```bash
+./build/bin/NetworkClientSample --server_ip 127.0.0.1 --server_port 9090
 ```
+
+[서버 예제](../Samples/NetworkServerSample/NetworkServerSample.cpp)는 받은 메시지의 ID와 세션별 하위 ID를 사용해 해당 클라이언트에 바이너리로 응답합니다. [클라이언트 예제](../Samples/NetworkClientSample/NetworkClientSample.cpp)는 연결이 확인되면 `echo`를 전송하고 바이너리 응답을 받을 때마다 메시지를 다시 보냅니다. 서버에서 `received_message: echo`, 클라이언트에서 `received_binary: echo`를 확인합니다.
+
+## 애플리케이션에서 사용하는 순서
+
+1. `std::make_shared`로 서버와 클라이언트를 만들고 같은 등록 키, 콜백, 하트비트 옵션을 설정합니다. 서버는 빈 ID와 ASCII 제어 문자가 들어 있는 ID를 거부합니다. 승인 응답을 송신 큐에 넣은 뒤에 해당 세션으로 일반 메시지를 보낼 수 있습니다. 각 콜백은 `std::expected<void, std::string>`을 반환합니다.
+2. `NetworkServer::start(port, buffer_size)`의 결과는 `std::expected<void, std::string>`입니다. `NetworkClient::start(host, port, buffer_size)`의 결과는 `bool`입니다. 각자 워커를 시작하지 못하면 오류 또는 `false`를 반환합니다. 클라이언트의 연결 콜백에서 승인 여부를 확인한 다음 데이터를 보냅니다.
+3. 서버에서 `send_message`, `send_binary`, `send_files` 호출 시 ID를 생략하면 전체 세션으로 보냅니다. ID만 지정하면 해당 ID의 모든 세션을, 하위 ID도 지정하면 해당 세션을 선택합니다.
+4. 종료 요청은 제어 스레드에서 처리합니다. 샘플은 `boost::asio::signal_set`으로 SIGINT와 SIGTERM을 받아 `stop()`을 호출합니다. 콜백에서 현재 워커를 조인하는 `stop()`, `drop_session()`, `drop_sessions()`를 직접 호출하면 교착할 수 있습니다.
+5. 별도 스레드가 `wait_stop(seconds)`으로 대기 중이면 `stop()`이 종료를 통지하고 대기 스레드가 정리합니다. 0초는 무기한 대기입니다. 양수이면 시간 만료 시에도 정리합니다. 클라이언트는 정리가 시작된 뒤에 대기해도 해당 연결의 정리가 끝난 후 반환합니다. 서버의 중복 대기 요청은 오류를 반환합니다.
+6. 서버는 세션별 연결과 종료 통지를 서버 워커에서 순서대로 처리합니다. `NetworkSession`을 직접 생성하는 경우 콜백은 세션 워커에서 실행됩니다. 같은 세션 객체를 재사용할 때는 `stop()`을 마친 뒤 새 소켓으로 `start()`를 호출합니다.
+
+## 프레임과 파일 수신
+
+`start`의 `buffer_size`는 한 번에 읽고 쓰는 데이터 크기입니다. 최솟값은 8바이트이며 TCP 송수신 버퍼 관리는 운영체제에 맡깁니다. 클라이언트와 서버의 각 세션은 수신 프레임을 복원해야 하므로 `low_priority_count`를 0으로 지정해도 `Low` 워커를 1개 사용합니다.
+
+- `send_message`와 `send_binary`는 호출 중에 프레임을 만들고 크기를 검사합니다. 성공은 송신 큐 등록을 뜻합니다. 소켓 쓰기는 워커가 수행하며 상대방의 수신 여부는 별도로 확인해야 합니다.
+- 전송 프레임과 압축을 푼 데이터의 한도는 각각 8 MiB입니다. 모드, 길이, 파일 설명, 암호화와 압축에 따른 크기 변화까지 반영하므로 파일을 담을 수 있는 실제 크기는 이보다 작습니다.
+- `send_files`는 시작 프레임과 각 파일의 결과 프레임을 합쳐 연결당 송신 대기 한도 1,024개를 적용합니다. 파일을 읽고 인코딩하는 동안에도 해당 결과가 차지할 자리를 유지합니다. 파일 목록이 비거나, 실패 통지에 필요한 설명을 한 프레임에 담을 수 없으면 전송 시작 전에 오류를 반환합니다.
+- 송수신 양쪽에서 한 번에 1~1,023개의 파일을 허용합니다. 수신 측은 각 인덱스를 한 번씩 처리합니다. 빈 파일에는 길이가 0인 본문 필드가 필요합니다. 읽지 못했거나 한도를 넘긴 파일은 실패 목록에 포함됩니다.
+- `received_file_callback`은 파일별로 실행되며 완료 순서는 달라질 수 있습니다. `received_files_callback`에서 실패한 설명과 성공한 설명·임시 경로 쌍을 확인합니다. 전달받은 임시 파일은 사용 후 애플리케이션에서 옮기거나 삭제합니다. 두 샘플은 파일별 콜백에서 임시 파일을 삭제하므로 전체 완료 시점에는 경로만 남습니다.
+
+[로컬 테스트 하네스](../docs/harness/README.md)와 [샘플 시험 절차](../docs/sample_test_cases.md)의 TC-2.1~2.10에서 전송, 재접속, 타이머, 종료를 확인할 수 있습니다.

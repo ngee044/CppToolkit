@@ -1,6 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
-
-include(CMakeDependentOption)
+cmake_minimum_required(VERSION 3.20)
 
 set(PROGRAM_NAME "CppToolkit")
 set(CMAKE_CXX_STANDARD 23)
@@ -16,7 +14,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 project(${PROGRAM_NAME} VERSION 1.0.0.0)
 
 option(USE_ENCRYPT_LIBS "Use encrypt library" ON)
-option(BUILD_THREAD_LIB "Build thread library" ON)
+option(BUILD_THREAD_LIB "Build ThreadSample (the Thread library is always required)" ON)
 option(BUILD_DATABASE_LIB "Build database library" ON)
 option(BUILD_NETWORK_LIB "Build network library" ON)
 option(BUILD_SAMPLES "Build samples" ON)
@@ -24,6 +22,8 @@ option(BUILD_RABBIT_MQ_LIB "Build rabbitmq library" ON)
 option(BUILD_REDIS_LIB "Build redis library" ON)
 option(BUILD_KAFKA_LIB "Build kafka library" ON)
 option(BUILD_AWS_LIB "Build aws library" OFF)
+
+include(cmake/Boost.cmake)
 
 add_subdirectory(Utilities)
 add_subdirectory(ThreadPool)

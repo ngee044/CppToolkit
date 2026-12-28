@@ -12,6 +12,8 @@ namespace RabbitMQ
 	public:
 		WorkQueueConsume(const std::string& host, int port, const std::string& user_name, const std::string& password, const SSLOptions& ssl_options = SSLOptions());
 
+		~WorkQueueConsume(void) override;
+
 		auto connect(int heartbeat) -> std::expected<void, std::string>;
 		auto start_consume(void) -> std::expected<void, std::string>;
 		auto stop_consume(void) -> std::expected<void, std::string>;

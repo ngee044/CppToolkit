@@ -20,12 +20,11 @@ project(${LIBRARY_NAME} VERSION 1.0.0.0)
 
 add_library(${LIBRARY_NAME} ${HEADER_FILES} ${SOURCE_FILES})
 target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(${LIBRARY_NAME} PUBLIC Thread)
 
 find_package(redis++ CONFIG REQUIRED)
-if(WIN32)
+if(TARGET redis++::redis++ AND (WIN32 OR NOT TARGET redis++::redis++_static))
     target_link_libraries(${LIBRARY_NAME} PUBLIC redis++::redis++)
 else()
     target_link_libraries(${LIBRARY_NAME} PUBLIC redis++::redis++_static)
 endif()
-
-target_link_libraries(${LIBRARY_NAME} PUBLIC Thread)

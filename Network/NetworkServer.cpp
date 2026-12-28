@@ -21,27 +21,22 @@ namespace Network
 {
 	NetworkServer::NetworkServer(const std::string& id, uint16_t high_priority_count, uint16_t normal_priority_count, uint16_t low_priority_count)
 		: id_(id)
+		, buffer_size_(1024)
 		, high_priority_count_(high_priority_count)
 		, normal_priority_count_(normal_priority_count)
-		, buffer_size_(1024)
 		, low_priority_count_(low_priority_count)
-		, io_context_(nullptr)
-		, acceptor_(nullptr)
-		, promise_status_(nullptr)
 		, heartbeat_enabled_(false)
-			, heartbeat_interval_sec_(30)
+		, heartbeat_interval_sec_(30)
 #ifdef USE_ENCRYPT_MODULE
-			, encrypt_mode_(false)
+		, encrypt_mode_(false)
 #endif
-			, heartbeat_missed_tolerance_(3)
-			, tearing_down_(false)
-			, maintenance_interval_sec_(5)
-		{
-		}
+		, maintenance_interval_sec_(5)
+		, heartbeat_missed_tolerance_(3)
+	{
+	}
 
 	NetworkServer::~NetworkServer(void)
 	{
-		drop_sessions();
 		destroy_io_context();
 
 		Logger::handle().write(LogTypes::Sequence, std::format("destroyed NetworkServer on {}", id()));
@@ -83,264 +78,146 @@ namespace Network
 	{
 		stop();
 
-		buffer_size_ = socket_buffer_size;
-
-		if (!create_io_context(port))
 		{
-			stop();
+			std::scoped_lock lock(mutex_);
+			if (io_context_)
+			{
+				return std::unexpected("previous server shutdown is still in progress");
+			}
 
-			return std::unexpected("");
+			buffer_size_ = socket_buffer_size;
+			auto result = create_io_context(port);
+			if (!result)
+			{
+				return result;
+			}
+
+			wait_connection();
+			if (auto started = create_thread_pool(); !started)
+			{
+				acceptor_.reset();
+				io_context_.reset();
+				return started;
+			}
 		}
-
-		// Make sure the context starts to run AFTER calling async_accept on acceptor
-		wait_connection();
-		start_main_job();
 		start_maintenance_job();
 
 		return {};
 	}
 
-	auto NetworkServer::send_binary(const std::vector<uint8_t>& binary,
-									const std::string& message,
-									const std::string& id,
-									const std::string& sub_id) -> std::expected<void, std::string>
+	auto NetworkServer::send_binary(const std::vector<uint8_t>& binary, const std::string& message, const std::string& id, const std::string& sub_id)
+		-> std::expected<void, std::string>
 	{
-		// Take a snapshot of current sessions to avoid iterating while unlocked reference mutates
-		std::vector<std::shared_ptr<NetworkSession>> snapshot;
-		{
-			std::unique_lock lock(mutex_);
-			snapshot = sessions_;
-		}
-
-		std::string broadcast_error;
-		for (auto& session : snapshot)
-		{
-			if (session == nullptr)
-			{
-				continue;
-			}
-
-			if (id.empty())
-			{
-				auto send_result = session->send_binary(binary, message);
-				if (!send_result)
-				{
-					if (!broadcast_error.empty())
-					{
-						broadcast_error += "; ";
-					}
-					broadcast_error += send_result.error();
-				}
-
-				continue;
-			}
-
-			if (id != session->id())
-			{
-				continue;
-			}
-
-			if (!sub_id.empty() && sub_id != session->sub_id())
-			{
-				continue;
-			}
-
-			auto send_result = session->send_binary(binary, message);
-			if (!send_result)
-			{
-				return std::unexpected(send_result.error());
-			}
-		}
-
-		if (!broadcast_error.empty())
-		{
-			return std::unexpected(broadcast_error);
-		}
-
-		return {};
+		return send_to_sessions(id, sub_id, [&](NetworkSession& session) { return session.send_binary(binary, message); });
 	}
 
 	auto NetworkServer::send_message(const std::string& message, const std::string& id, const std::string& sub_id) -> std::expected<void, std::string>
 	{
-		std::vector<std::shared_ptr<NetworkSession>> snapshot;
-		{
-			std::unique_lock lock(mutex_);
-			snapshot = sessions_;
-		}
-
-		std::string broadcast_error;
-		for (auto& session : snapshot)
-		{
-			if (session == nullptr)
-			{
-				continue;
-			}
-
-			if (id.empty())
-			{
-				auto send_result = session->send_message(message);
-				if (!send_result)
-				{
-					if (!broadcast_error.empty())
-					{
-						broadcast_error += "; ";
-					}
-					broadcast_error += send_result.error();
-				}
-
-				continue;
-			}
-
-			if (id != session->id())
-			{
-				continue;
-			}
-
-			if (!sub_id.empty() && sub_id != session->sub_id())
-			{
-				continue;
-			}
-
-			auto send_result = session->send_message(message);
-			if (!send_result)
-			{
-				return std::unexpected(send_result.error());
-			}
-		}
-
-		if (!broadcast_error.empty())
-		{
-			return std::unexpected(broadcast_error);
-		}
-
-		return {};
+		return send_to_sessions(id, sub_id, [&](NetworkSession& session) { return session.send_message(message); });
 	}
 
-	auto NetworkServer::send_files(const std::vector<std::pair<std::string, std::string>>& file_informations,
-								   const std::string& id,
-								   const std::string& sub_id) -> std::expected<void, std::string>
+	auto NetworkServer::send_files(const std::vector<std::pair<std::string, std::string>>& file_informations, const std::string& id, const std::string& sub_id)
+		-> std::expected<void, std::string>
+	{
+		return send_to_sessions(id, sub_id, [&](NetworkSession& session) { return session.send_files(file_informations); });
+	}
+
+	auto NetworkServer::send_to_sessions(const std::string& id, const std::string& sub_id, const std::function<std::expected<void, std::string>(NetworkSession&)>& send)
+		-> std::expected<void, std::string>
 	{
 		std::vector<std::shared_ptr<NetworkSession>> snapshot;
 		{
-			std::unique_lock lock(mutex_);
+			std::scoped_lock lock(mutex_);
 			snapshot = sessions_;
 		}
 
 		std::string broadcast_error;
-		for (auto& session : snapshot)
+		for (const auto& session : snapshot)
 		{
-			if (session == nullptr)
+			if (!session || (!id.empty() && (session->id() != id || (!sub_id.empty() && session->sub_id() != sub_id))))
 			{
 				continue;
 			}
-
-			if (id.empty())
-			{
-				auto send_result = session->send_files(file_informations);
-				if (!send_result)
-				{
-					if (!broadcast_error.empty())
-					{
-						broadcast_error += "; ";
-					}
-					broadcast_error += send_result.error();
-				}
-
-				continue;
-			}
-
-			if (id != session->id())
+			auto result = send(*session);
+			if (result)
 			{
 				continue;
 			}
-
-			if (!sub_id.empty() && sub_id != session->sub_id())
+			if (!id.empty())
 			{
-				continue;
+				return result;
 			}
-
-			auto send_result = session->send_files(file_informations);
-			if (!send_result)
+			if (!broadcast_error.empty())
 			{
-				return std::unexpected(send_result.error());
+				broadcast_error += "; ";
 			}
+			broadcast_error += result.error();
 		}
-
 		if (!broadcast_error.empty())
 		{
 			return std::unexpected(broadcast_error);
 		}
-
 		return {};
 	}
 
 	auto NetworkServer::wait_stop(uint32_t seconds) -> std::expected<void, std::string>
 	{
-		if (io_context_ == nullptr)
+		std::unique_lock lock(mutex_);
+		if (!io_context_)
 		{
 			return std::unexpected("io_context is null");
 		}
-
-		promise_status_ = std::make_unique<std::promise<bool>>();
-		future_status_ = promise_status_->get_future();
-
+		if (waiting_for_stop_ || tearing_down_)
+		{
+			return std::unexpected("server is already waiting for stop or shutting down");
+		}
+		waiting_for_stop_ = true;
 		if (seconds == 0)
 		{
-			Logger::handle().write(LogTypes::Debug, std::format("attempt to wait until stop NetworkServer on {}", id_));
-
-			future_status_.wait();
+			stop_condition_.wait(lock, [this] { return tearing_down_; });
 		}
 		else
 		{
-			Logger::handle().write(LogTypes::Debug, std::format("attempt to wait on {} seconds or until NetworkServer for {} stops", id_, seconds));
-
-			future_status_.wait_for(std::chrono::seconds(seconds));
+			stop_condition_.wait_for(lock, std::chrono::seconds(seconds), [this] { return tearing_down_; });
 		}
-
-		drop_sessions();
+		tearing_down_ = true;
+		waiting_for_stop_ = false;
+		lock.unlock();
 		destroy_io_context();
-
 		return {};
 	}
 
 	auto NetworkServer::stop(void) -> std::expected<void, std::string>
 	{
-		if (io_context_ == nullptr)
 		{
-			return std::unexpected("io_context is null");
-		}
-
-		Logger::handle().write(LogTypes::Debug, std::format("attempt to stop NetworkServer on {}", id_));
-
-		if (promise_status_ != nullptr)
-		{
-			try
+			std::scoped_lock lock(mutex_);
+			if (!io_context_)
 			{
-				promise_status_->set_value(true);
+				return std::unexpected("io_context is null");
 			}
-			catch (const std::future_error&)
+			if (tearing_down_)
 			{
+				return {};
 			}
-			promise_status_.reset();
-
-			return {};
+			tearing_down_ = true;
+			if (waiting_for_stop_)
+			{
+				stop_condition_.notify_one();
+				return {};
+			}
 		}
-
-		drop_sessions();
 		destroy_io_context();
-
 		return {};
 	}
 
-	auto NetworkServer::received_connection_callback(
-		const std::function<std::expected<void, std::string>(const std::string&, const std::string&, bool)>& callback) -> void
+	auto NetworkServer::received_connection_callback(const std::function<std::expected<void, std::string>(const std::string&, const std::string&, bool)>& callback)
+		-> void
 	{
 		received_connection_callback_ = callback;
 	}
 
 	auto NetworkServer::received_binary_callback(
-		const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>&
-			callback) -> void
+		const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>& callback) -> void
 	{
 		received_binary_callback_ = callback;
 	}
@@ -352,8 +229,7 @@ namespace Network
 	}
 
 	auto NetworkServer::received_file_callback(
-		const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>&
-			callback) -> void
+		const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>& callback) -> void
 	{
 		received_file_callback_ = callback;
 	}
@@ -367,73 +243,74 @@ namespace Network
 
 	auto NetworkServer::drop_session(const std::string& id, const std::string& sub_id) -> void
 	{
-		std::scoped_lock lock(mutex_);
-
-		std::vector<std::shared_ptr<NetworkSession>> sessions;
-		sessions.swap(sessions_);
-
-		for (auto& session : sessions)
-		{
-			if (session == nullptr)
-			{
-				continue;
-			}
-
-			if (id.compare(session->id()) == 0 && sub_id.compare(session->sub_id()) == 0)
-			{
-				session->stop();
-				continue;
-			}
-
-			sessions_.push_back(session);
-		}
-
-		sessions.clear();
+		remove_sessions([&](NetworkSession& session) { return session.id() == id && session.sub_id() == sub_id; });
 	}
 
 	auto NetworkServer::drop_sessions(const std::string& id) -> void
 	{
-		std::scoped_lock lock(mutex_);
+		remove_sessions([&](NetworkSession& session) { return session.id() == id; });
+	}
 
-		std::vector<std::shared_ptr<NetworkSession>> sessions;
-		sessions.swap(sessions_);
-
-		for (auto& session : sessions)
+	auto NetworkServer::remove_sessions(const std::function<bool(NetworkSession&)>& match) -> size_t
+	{
+		std::vector<std::shared_ptr<NetworkSession>> removed;
+		size_t remaining;
 		{
-			if (session == nullptr)
+			std::scoped_lock lock(mutex_);
+			std::erase_if(sessions_,
+						  [&](const auto& session)
+						  {
+							  if (session && !match(*session))
+							  {
+								  return false;
+							  }
+							  if (session)
+							  {
+								  removed.push_back(session);
+							  }
+							  return true;
+						  });
+			remaining = sessions_.size();
+			if (removed.empty())
 			{
-				continue;
+				return remaining;
 			}
-
-			if (id.compare(session->id()) == 0)
-			{
-				session->stop();
-				continue;
-			}
-
-			sessions_.push_back(session);
+			++pending_removals_;
 		}
 
-		sessions.clear();
+		// Session workers can call send_message() while stop() joins them.
+		for (const auto& session : removed)
+		{
+			session->stop();
+		}
+		removed.clear();
+		std::scoped_lock lock(mutex_);
+		if (--pending_removals_ == 0)
+		{
+			stop_condition_.notify_all();
+		}
+		return remaining;
 	}
 
 	auto NetworkServer::received_connection(const std::vector<uint8_t>& condition) -> std::expected<void, std::string>
 	{
-		if (thread_pool_ == nullptr)
+		std::scoped_lock lock(mutex_);
+		if (tearing_down_ || !thread_pool_)
 		{
 			return std::unexpected("there is no thread pool handle");
 		}
 
-		auto push_result = thread_pool_->push(std::make_shared<Job>(JobPriorities::Normal, condition,
-														std::bind(&NetworkServer::received_connection_handler, this, std::placeholders::_1), "received_connection_job"));
-		if (!push_result) { return std::unexpected(push_result.error()); }
+		auto push_result = thread_pool_->push(std::make_shared<Job>(
+			JobPriorities::Normal, condition, std::bind(&NetworkServer::received_connection_handler, this, std::placeholders::_1), "received_connection_job"));
+		if (!push_result)
+		{
+			return std::unexpected(push_result.error());
+		}
 		return {};
 	}
 
-	auto NetworkServer::received_binary(const std::string& id,
-										const std::string& sub_id,
-										const std::string& message,
-										const std::vector<uint8_t>& data) -> std::expected<void, std::string>
+	auto NetworkServer::received_binary(const std::string& id, const std::string& sub_id, const std::string& message, const std::vector<uint8_t>& data)
+		-> std::expected<void, std::string>
 	{
 		if (received_binary_callback_ == nullptr)
 		{
@@ -453,10 +330,8 @@ namespace Network
 		return received_message_callback_(id, sub_id, message);
 	}
 
-	auto NetworkServer::received_file(const std::string& id,
-									  const std::string& sub_id,
-									  const std::string& message,
-									  const std::vector<uint8_t>& file_path) -> std::expected<void, std::string>
+	auto NetworkServer::received_file(const std::string& id, const std::string& sub_id, const std::string& message, const std::vector<uint8_t>& file_path)
+		-> std::expected<void, std::string>
 	{
 		if (received_file_callback_ == nullptr)
 		{
@@ -479,116 +354,56 @@ namespace Network
 		return received_files_callback_(id, sub_id, failures, successes);
 	}
 
-	auto NetworkServer::create_io_context(uint16_t port) -> bool
+	auto NetworkServer::create_io_context(uint16_t port) -> std::expected<void, std::string>
 	{
-		destroy_io_context();
-
-		std::unique_lock<std::mutex> lock(mutex_);
-
-		io_context_ = std::make_shared<boost::asio::io_context>();
-
-    try
-    {
-        acceptor_ = std::make_shared<boost::asio::ip::tcp::acceptor>(*io_context_, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), port), false);
-        // Allow quick restarts without TIME_WAIT bind errors
-        acceptor_->set_option(boost::asio::socket_base::reuse_address(true));
-		}
-		catch (const std::overflow_error& message)
+		try
 		{
-			acceptor_.reset();
-			lock.unlock();
-			destroy_io_context();
-			Logger::handle().write(LogTypes::Exception, std::format("cannot create acceptor on NetworkServer on {} => {}", id_, message.what()));
-
-			return false;
+			auto context = std::make_shared<boost::asio::io_context>();
+			acceptor_ = std::make_shared<boost::asio::ip::tcp::acceptor>(*context, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), port));
+			io_context_ = std::move(context);
 		}
-		catch (const std::runtime_error& message)
+		catch (const std::exception& e)
 		{
-			acceptor_.reset();
-			lock.unlock();
-			destroy_io_context();
-			Logger::handle().write(LogTypes::Exception, std::format("cannot create acceptor on NetworkServer on {} => {}", id_, message.what()));
-
-			return false;
-		}
-		catch (const std::exception& message)
-		{
-			acceptor_.reset();
-			lock.unlock();
-			destroy_io_context();
-			Logger::handle().write(LogTypes::Exception, std::format("cannot create acceptor on NetworkServer on {} => {}", id_, message.what()));
-
-			return false;
-		}
-		catch (...)
-		{
-			acceptor_.reset();
-			lock.unlock();
-			destroy_io_context();
-			Logger::handle().write(LogTypes::Exception, std::format("cannot create acceptor on NetworkServer on {} => unexpected error", id_));
-
-			return false;
+			auto message = std::format("cannot create acceptor on NetworkServer on {} => {}", id_, e.what());
+			Logger::handle().write(LogTypes::Exception, message);
+			return std::unexpected(message);
 		}
 
-		tearing_down_.store(false);
-
-		create_thread_pool();
-
-		return true;
+		tearing_down_ = false;
+		return {};
 	}
 
 	auto NetworkServer::start_maintenance_job(void) -> void
 	{
-		std::scoped_lock<std::mutex> lock(mutex_);
-
-		if (tearing_down_.load() || io_context_ == nullptr)
+		std::scoped_lock lock(mutex_);
+		if (tearing_down_ || !io_context_)
 		{
 			return;
 		}
 
-		maintenance_timer_ = std::make_shared<boost::asio::steady_timer>(*io_context_);
-		auto schedule = [this]()
+		if (!maintenance_timer_)
 		{
-			if (maintenance_timer_ == nullptr)
+			maintenance_timer_ = std::make_shared<boost::asio::steady_timer>(*io_context_);
+		}
+		maintenance_timer_->expires_after(std::chrono::seconds(maintenance_interval_sec_));
+		maintenance_timer_->async_wait(
+			[this](const boost::system::error_code& ec)
 			{
-				return;
-			}
-			maintenance_timer_->expires_after(std::chrono::seconds(maintenance_interval_sec_));
-			maintenance_timer_->async_wait([this](const boost::system::error_code& ec)
-										  {
-											  if (ec == boost::asio::error::operation_aborted)
-											  {
-												  return;
-											  }
-
-											  // Remove expired/closed/null sessions
-											  std::unique_lock lock(mutex_);
-											  auto iter = sessions_.begin();
-											  while (iter != sessions_.end())
-											  {
-												  if (!*iter || (*iter)->condition() == ConnectConditions::Expired || (*iter)->state() == SessionState::Closed)
-												  {
-													  if (*iter)
-													  {
-														  (*iter)->stop();
-													  }
-													  iter = sessions_.erase(iter);
-												  }
-												  else
-												  {
-													  ++iter;
-												  }
-											  }
-											  lock.unlock();
-											  Logger::handle().write(LogTypes::Information,
-																   std::format("maintenance: sessions={} (heartbeat:{}s enabled:{})",
-																		   sessions_.size(), heartbeat_interval_sec_, heartbeat_enabled_));
-											  // Reschedule
-											  start_maintenance_job();
-										  });
-		};
-
-		schedule();
+				if (ec)
+				{
+					return;
+				}
+				// A queued disconnect removes its own session. Reclaim failed notifications here.
+				const auto remaining = remove_sessions(
+					[](NetworkSession& session)
+					{
+						const auto state = session.state();
+						return state == SessionState::Closing || state == SessionState::Closed;
+					});
+				Logger::handle().write(LogTypes::Information,
+									   std::format("maintenance: sessions={} (heartbeat:{}s enabled:{})", remaining, heartbeat_interval_sec_, heartbeat_enabled_));
+				start_maintenance_job();
+			});
 	}
 
 	auto NetworkServer::stop_maintenance_job(void) -> void
@@ -605,7 +420,7 @@ namespace Network
 		{
 			std::scoped_lock<std::mutex> lock(mutex_);
 
-			tearing_down_.store(true);
+			tearing_down_ = true;
 
 			stop_maintenance_job();
 
@@ -628,24 +443,32 @@ namespace Network
 		}
 
 		destroy_thread_pool();
+		remove_sessions([](NetworkSession&) { return true; });
 
-		std::scoped_lock<std::mutex> lock(mutex_);
+		// A concurrent drop may already have detached a session whose worker is still running.
+		std::unique_lock lock(mutex_);
+		stop_condition_.wait(lock, [this] { return pending_removals_ == 0; });
 
 		acceptor_.reset();
 		io_context_.reset();
 	}
 
-	auto NetworkServer::create_thread_pool(void) -> void
+	auto NetworkServer::create_thread_pool(void) -> std::expected<void, std::string>
 	{
-		destroy_thread_pool();
-
-		thread_pool_ = std::make_shared<ThreadPool>(std::format("ThreadPool on NetworkServer on {}", id_));
-		thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::High }));
-		thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::Normal }));
-		thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::Low }));
-		thread_pool_->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
-
-		thread_pool_->start();
+		auto pool = std::make_shared<ThreadPool>(std::format("ThreadPool on NetworkServer on {}", id_));
+		pool->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::Normal }));
+		pool->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
+		auto queued = pool->push(std::make_shared<Job>(JobPriorities::LongTerm, [this] { return run(); }, "run", false));
+		if (!queued)
+		{
+			return queued;
+		}
+		if (auto started = pool->start(); !started)
+		{
+			return started;
+		}
+		thread_pool_ = std::move(pool);
+		return {};
 	}
 
 	auto NetworkServer::destroy_thread_pool(void) -> void
@@ -659,38 +482,6 @@ namespace Network
 		thread_pool_.reset();
 	}
 
-	auto NetworkServer::drop_sessions(void) -> void
-	{
-		std::scoped_lock lock(mutex_);
-
-		std::vector<std::shared_ptr<NetworkSession>> sessions;
-		sessions.swap(sessions_);
-
-		bool result = false;
-		for (auto& session : sessions)
-		{
-			if (session == nullptr)
-			{
-				continue;
-			}
-
-			session->received_connection_callback(nullptr);
-			session->received_message_callback(nullptr);
-			session->received_binary_callback(nullptr);
-			session->received_file_callback(nullptr);
-			session->received_files_callback(nullptr);
-
-			session->stop();
-		}
-
-		sessions.clear();
-	}
-
-	auto NetworkServer::start_main_job(void) -> void
-	{
-		thread_pool_->push(std::make_shared<Job>(JobPriorities::LongTerm, std::bind(&NetworkServer::run, this), "main_job_for_server", false));
-	}
-
 	auto NetworkServer::wait_connection(void) -> void
 	{
 		if (acceptor_ == nullptr)
@@ -701,61 +492,62 @@ namespace Network
 		acceptor_->async_accept(
 			[this](boost::system::error_code ec, boost::asio::ip::tcp::socket new_socket)
 			{
-				if (ec || tearing_down_.load())
 				{
-					return;
-				}
-
-#ifdef _DEBUG
-				Logger::handle().write(
-					LogTypes::Debug, std::format("accepted new client: {}:{}", new_socket.remote_endpoint().address().to_string(), new_socket.remote_endpoint().port()));
-#endif
-
-
-#ifdef USE_ENCRYPT_MODULE
-				std::shared_ptr<NetworkSession> session = std::make_shared<NetworkSession>(id_,
-						encrypt_mode_,
-						high_priority_count_,
-						normal_priority_count_,
-						low_priority_count_,
-						heartbeat_enabled_,
-						heartbeat_interval_sec_);
-#else
-				std::shared_ptr<NetworkSession> session = std::make_shared<NetworkSession>(id_,
-						high_priority_count_,
-						normal_priority_count_,
-						low_priority_count_,
-						heartbeat_enabled_,
-						heartbeat_interval_sec_);
-#endif
-				if (session == nullptr)
-				{
+					std::scoped_lock lock(mutex_);
+					if (tearing_down_ || ec == boost::asio::error::operation_aborted)
+					{
+						return;
+					}
 					wait_connection();
-
+				}
+				if (ec)
+				{
+					Logger::handle().write(LogTypes::Error, std::format("accept failed: {}", ec.message()));
 					return;
 				}
 
-				session->register_key(registered_key_);
-				// Apply heartbeat tolerance to the new session
-				session->set_max_missed_heartbeats(heartbeat_missed_tolerance_);
-				session->received_connection_callback(std::bind(&NetworkServer::received_connection, this, std::placeholders::_1));
-				session->received_binary_callback(
-					std::bind(&NetworkServer::received_binary, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
-				session->received_message_callback(
-					std::bind(&NetworkServer::received_message, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
-				session->received_file_callback(
-					std::bind(&NetworkServer::received_file, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
-				session->received_files_callback(
-					std::bind(&NetworkServer::received_files, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
-
-				session->start(std::make_shared<boost::asio::ip::tcp::socket>(std::move(new_socket)), buffer_size_);
-
+				std::shared_ptr<NetworkSession> session;
+				try
 				{
-					std::scoped_lock<std::mutex> lock(mutex_);
-					sessions_.push_back(session);
-				}
+					session = std::make_shared<NetworkSession>(id_,
+#ifdef USE_ENCRYPT_MODULE
+															   encrypt_mode_,
+#endif
+															   high_priority_count_, normal_priority_count_, low_priority_count_, heartbeat_enabled_,
+															   heartbeat_interval_sec_);
+					session->register_key(registered_key_);
+					// Apply heartbeat tolerance to the new session
+					session->set_max_missed_heartbeats(heartbeat_missed_tolerance_);
+					session->server_managed_ = true;
+					session->received_connection_callback(std::bind(&NetworkServer::received_connection, this, std::placeholders::_1));
+					session->received_binary_callback(
+						std::bind(&NetworkServer::received_binary, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
+					session->received_message_callback(
+						std::bind(&NetworkServer::received_message, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
+					session->received_file_callback(
+						std::bind(&NetworkServer::received_file, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
+					session->received_files_callback(
+						std::bind(&NetworkServer::received_files, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4));
 
-				wait_connection();
+					std::scoped_lock lock(mutex_);
+					if (tearing_down_)
+					{
+						return;
+					}
+					session->start(std::make_shared<boost::asio::ip::tcp::socket>(std::move(new_socket)), buffer_size_);
+					if (session->state() != SessionState::Closed)
+					{
+						sessions_.push_back(std::move(session));
+					}
+				}
+				catch (const std::exception& e)
+				{
+					if (session)
+					{
+						session->stop();
+					}
+					Logger::handle().write(LogTypes::Error, std::format("cannot start session: {}", e.what()));
+				}
 			});
 	}
 
@@ -787,41 +579,19 @@ namespace Network
 			return std::unexpected("invalid connection message: missing condition");
 		}
 
+		const std::string id(condition_message.at("id").as_string());
+		const std::string sub_id(condition_message.at("sub_id").as_string());
 		Logger::handle().write(LogTypes::Debug,
-							   std::format("received connection message from NetworkSession : [{}:{}] => {}", condition_message.at("id").as_string().data(),
-										   condition_message.at("sub_id").as_string().data(), condition_message.at("condition").as_bool()));
+							   std::format("received connection message from NetworkSession : [{}:{}] => {}", id, sub_id, condition_message.at("condition").as_bool()));
 
 		if (!condition_message.at("condition").as_bool())
 		{
-			std::unique_lock lock(mutex_);
-			auto iter = sessions_.begin();
-			while (iter != sessions_.end())
-			{
-				if (*iter == nullptr)
-				{
-					iter = sessions_.erase(iter);
-
-					continue;
-				}
-
-				if ((*iter)->condition() != ConnectConditions::Expired)
-				{
-					iter++;
-
-					continue;
-				}
-
-				(*iter).reset();
-				iter = sessions_.erase(iter);
-			}
-			lock.unlock();
+			remove_sessions([&](NetworkSession& session) { return session.sub_id() == sub_id && session.condition() == ConnectConditions::Expired; });
 		}
 
-		Logger::handle().write(LogTypes::Information, std::format("working session count : {}", sessions_.size()));
-
-		// Detailed session state counts
 		{
-			std::unique_lock<std::mutex> lock(mutex_);
+			std::scoped_lock lock(mutex_);
+			Logger::handle().write(LogTypes::Information, std::format("working session count : {}", sessions_.size()));
 			size_t create_cnt = 0, handshaking_cnt = 0, authed_cnt = 0, ingame_cnt = 0, closing_cnt = 0, closed_cnt = 0;
 			for (const auto& s : sessions_)
 			{
@@ -831,19 +601,31 @@ namespace Network
 				}
 				switch (s->state())
 				{
-				case SessionState::Create: create_cnt++; break;
-				case SessionState::Handshaking: handshaking_cnt++; break;
-				case SessionState::Authenticated: authed_cnt++; break;
-				case SessionState::InGame: ingame_cnt++; break;
-				case SessionState::Closing: closing_cnt++; break;
-				case SessionState::Closed: closed_cnt++; break;
-				default: break;
+				case SessionState::Create:
+					create_cnt++;
+					break;
+				case SessionState::Handshaking:
+					handshaking_cnt++;
+					break;
+				case SessionState::Authenticated:
+					authed_cnt++;
+					break;
+				case SessionState::InGame:
+					ingame_cnt++;
+					break;
+				case SessionState::Closing:
+					closing_cnt++;
+					break;
+				case SessionState::Closed:
+					closed_cnt++;
+					break;
+				default:
+					break;
 				}
 			}
 
-			Logger::handle().write(LogTypes::Debug,
-								std::format("sessions by state - Create:{} Handshaking:{} Authenticated:{} InGame:{} Closing:{} Closed:{}",
-										create_cnt, handshaking_cnt, authed_cnt, ingame_cnt, closing_cnt, closed_cnt));
+			Logger::handle().write(LogTypes::Debug, std::format("sessions by state - Create:{} Handshaking:{} Authenticated:{} InGame:{} Closing:{} Closed:{}",
+																create_cnt, handshaking_cnt, authed_cnt, ingame_cnt, closing_cnt, closed_cnt));
 		}
 
 		if (received_connection_callback_ == nullptr)
@@ -851,8 +633,7 @@ namespace Network
 			return std::unexpected("there is no callback to handle received connection");
 		}
 
-		return received_connection_callback_(condition_message.at("id").as_string().data(), condition_message.at("sub_id").as_string().data(),
-											 condition_message.at("condition").as_bool());
+		return received_connection_callback_(id, sub_id, condition_message.at("condition").as_bool());
 	}
 
 	auto NetworkServer::run(void) -> std::expected<void, std::string>

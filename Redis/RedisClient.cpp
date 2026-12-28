@@ -1,6 +1,7 @@
 // RedisClient.cpp
 #include "RedisClient.h"
 
+#include <chrono>
 #include <format>
 #include <iostream>
 
@@ -43,48 +44,58 @@ namespace Redis
 		return connector_->disconnect();
 	}
 
-	auto RedisClient::set(const std::string& key, const std::string& value, long ttl_seconds) -> std::expected<void, std::string>
+	auto RedisClient::ensure_connected(std::string_view operation) -> std::expected<void, std::string>
 	{
 		if (connector_ == nullptr)
 		{
 			return std::unexpected("Connector is not created.");
 		}
-
 		if (!connector_->is_connected())
 		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
+			auto result = connector_->connect();
+			if (!result)
 			{
-				return std::unexpected(std::format("failed to set value: {}", connect_result.error()));
+				return std::unexpected(std::format("failed to {}: {}", operation, result.error()));
 			}
 		}
+		return {};
+	}
 
-		auto transaction = connector_->get_transaction();
-		if (transaction == nullptr)
+	auto RedisClient::prepare_write(std::string_view operation, long ttl_seconds) -> std::expected<void, std::string>
+	{
+		// Redis stores absolute millisecond deadlines. A failed EXPIRE does not roll back earlier commands in EXEC.
+		if (ttl_seconds > 0)
+		{
+			using namespace std::chrono;
+			const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch());
+			if (ttl_seconds > duration_cast<seconds>(milliseconds::max() - now).count())
+			{
+				return std::unexpected("TTL exceeds the Redis expiration range.");
+			}
+		}
+		return ensure_connected(operation);
+	}
+
+	auto RedisClient::set(const std::string& key, const std::string& value, long ttl_seconds) -> std::expected<void, std::string>
+	{
+		auto ready = prepare_write("set value", ttl_seconds);
+		if (!ready)
+		{
+			return std::unexpected(ready.error());
+		}
+
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
 		{
 			return std::unexpected("failed to get redis connection.");
 		}
 
 		try
 		{
-			transaction->set(key, value);
-			if (ttl_seconds > 0)
-			{
-				transaction->expire(key, ttl_seconds);
-			}
-			auto results = transaction->exec();
-
-			if (!results.get<bool>(0))
+			const auto ttl = ttl_seconds > 0 ? std::chrono::seconds(ttl_seconds) : std::chrono::seconds::zero();
+			if (!redis->set(key, value, ttl))
 			{
 				return std::unexpected("failed to set value.");
-			}
-
-			if (ttl_seconds > 0)
-			{
-				if (!results.get<bool>(1))
-				{
-					return std::unexpected("failed to set TTL.");
-				}
 			}
 
 			return {};
@@ -99,18 +110,10 @@ namespace Redis
 
 	auto RedisClient::get(const std::string& key) -> std::expected<std::string, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("get value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to get value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -139,18 +142,10 @@ namespace Redis
 
 	auto RedisClient::lpush(const std::string& key, const std::vector<std::string>& values, long ttl_seconds) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = prepare_write("lpush value", ttl_seconds);
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to lpush value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto transaction = connector_->get_transaction();
@@ -194,18 +189,10 @@ namespace Redis
 
 	auto RedisClient::rpush(const std::string& key, const std::vector<std::string>& values, long ttl_seconds) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = prepare_write("rpush value", ttl_seconds);
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to rpush value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto transaction = connector_->get_transaction();
@@ -249,18 +236,10 @@ namespace Redis
 
 	auto RedisClient::lpop(const std::string& key) -> std::expected<std::optional<std::string>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("lpop value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to lpop value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -286,18 +265,10 @@ namespace Redis
 
 	auto RedisClient::rpop(const std::string& key) -> std::expected<std::optional<std::string>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("rpop value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to rpop value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -326,18 +297,10 @@ namespace Redis
 
 	auto RedisClient::lrange(const std::string& key, long start, long stop) -> std::expected<std::vector<std::string>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("lrange value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to lrange value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -363,18 +326,10 @@ namespace Redis
 
 	auto RedisClient::blpop(const std::string& key, const std::optional<long>& timeout_seconds) -> std::expected<std::optional<std::string>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("blpop value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to blpop value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -401,22 +356,12 @@ namespace Redis
 		}
 	}
 
-	auto RedisClient::zadd(const std::string& key,
-						   const std::vector<std::pair<std::string, double>>& members,
-						   long ttl_seconds) -> std::expected<long long, std::string>
+	auto RedisClient::zadd(const std::string& key, const std::vector<std::pair<std::string, double>>& members, long ttl_seconds) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = prepare_write("zadd value", ttl_seconds);
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to zadd value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto transaction = connector_->get_transaction();
@@ -460,18 +405,10 @@ namespace Redis
 
 	auto RedisClient::zrange(const std::string& key, long start, long stop, bool with_scores) -> std::expected<std::vector<std::string>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("zrange value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to zrange value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -510,18 +447,10 @@ namespace Redis
 
 	auto RedisClient::zrem(const std::string& key, const std::vector<std::string>& members) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("zrem value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to zrem value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -550,18 +479,10 @@ namespace Redis
 
 	auto RedisClient::set_ttl(const std::string& key, long ttl_seconds) -> std::expected<void, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = prepare_write("expire value", ttl_seconds);
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to expire value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -589,18 +510,10 @@ namespace Redis
 
 	auto RedisClient::llen(const std::string& key) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("llen value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to llen value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -629,18 +542,10 @@ namespace Redis
 
 	auto RedisClient::del(const std::string& key) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("del value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to del value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -669,18 +574,10 @@ namespace Redis
 
 	auto RedisClient::lrem(const std::string& key, long count, const std::string& value) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("lrem value");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to lrem value: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -710,18 +607,10 @@ namespace Redis
 	auto RedisClient::xadd(const std::string& key, const std::map<std::string, std::string>& fields, const std::optional<std::string>& id, long maxlen, long ttl_seconds)
 		-> std::expected<std::string, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = prepare_write("xadd", ttl_seconds);
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xadd: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto transaction = connector_->get_transaction();
@@ -798,18 +687,10 @@ namespace Redis
 	auto RedisClient::xread(const std::vector<std::string>& keys, const std::vector<std::string>& ids, long count, long block)
 		-> std::expected<std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::map<std::string, std::string>>>>>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xread");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xread: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -867,18 +748,10 @@ namespace Redis
 
 	auto RedisClient::xlen(const std::string& key) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xlen");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xlen: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -901,18 +774,10 @@ namespace Redis
 
 	auto RedisClient::xdel(const std::string& key, const std::vector<std::string>& ids) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xdel");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xdel: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -933,23 +798,13 @@ namespace Redis
 		}
 	}
 
-	auto RedisClient::xrange(const std::string& key,
-							 const std::string& start,
-							 const std::string& end,
-							 long count) -> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>
+	auto RedisClient::xrange(const std::string& key, const std::string& start, const std::string& end, long count)
+		-> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xrange");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xrange: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -979,23 +834,48 @@ namespace Redis
 		}
 	}
 
-	auto RedisClient::xgroup_create(const std::string& key,
-									const std::string& group_name,
-									const std::string& id,
-									bool mkstream) -> std::expected<void, std::string>
+	auto RedisClient::xrevrange(const std::string& key, const std::string& end, const std::string& start, long count)
+		-> std::expected<std::vector<std::pair<std::string, std::map<std::string, std::string>>>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xrevrange");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
+			return std::unexpected(ready.error());
 		}
 
-		if (!connector_->is_connected())
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
 		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
+			return std::unexpected("failed to get redis connection.");
+		}
+
+		try
+		{
+			std::vector<std::pair<std::string, std::map<std::string, std::string>>> result;
+			if (count > 0)
 			{
-				return std::unexpected(std::format("failed to create group: {}", connect_result.error()));
+				redis->xrevrange(key, end, start, count, std::back_inserter(result));
+
+				return result;
 			}
+
+			redis->xrevrange(key, end, start, std::back_inserter(result));
+
+			return result;
+		}
+		catch (const sw::redis::Error& err)
+		{
+			connector_->disconnect();
+			return std::unexpected(std::format("failed to xrevrange: {}", err.what()));
+		}
+	}
+
+	auto RedisClient::xgroup_create(const std::string& key, const std::string& group_name, const std::string& id, bool mkstream) -> std::expected<void, std::string>
+	{
+		auto ready = ensure_connected("create group");
+		if (!ready)
+		{
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -1030,6 +910,35 @@ namespace Redis
 		}
 	}
 
+	auto RedisClient::xgroup_destroy(const std::string& key, const std::string& group_name) -> std::expected<void, std::string>
+	{
+		auto ready = ensure_connected("destroy group");
+		if (!ready)
+		{
+			return std::unexpected(ready.error());
+		}
+
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
+		{
+			return std::unexpected("failed to get redis connection.");
+		}
+
+		try
+		{
+			if (redis->xgroup_destroy(key, group_name) == 0)
+			{
+				return std::unexpected("consumer group does not exist");
+			}
+			return {};
+		}
+		catch (const sw::redis::Error& err)
+		{
+			connector_->disconnect();
+			return std::unexpected(std::format("failed to destroy group: {}", err.what()));
+		}
+	}
+
 	auto RedisClient::xreadgroup(const std::string& group_name,
 								 const std::string& consumer_name,
 								 const std::vector<std::string>& keys,
@@ -1038,18 +947,10 @@ namespace Redis
 								 long block)
 		-> std::expected<std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::map<std::string, std::string>>>>>, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xreadgroup");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xreadgroup: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();
@@ -1105,22 +1006,12 @@ namespace Redis
 		}
 	}
 
-	auto RedisClient::xack(const std::string& key,
-						   const std::string& group_name,
-						   const std::vector<std::string>& ids) -> std::expected<long long, std::string>
+	auto RedisClient::xack(const std::string& key, const std::string& group_name, const std::vector<std::string>& ids) -> std::expected<long long, std::string>
 	{
-		if (connector_ == nullptr)
+		auto ready = ensure_connected("xack");
+		if (!ready)
 		{
-			return std::unexpected("Connector is not created.");
-		}
-
-		if (!connector_->is_connected())
-		{
-			auto connect_result = connector_->connect();
-			if (!connect_result.has_value())
-			{
-				return std::unexpected(std::format("failed to xack: {}", connect_result.error()));
-			}
+			return std::unexpected(ready.error());
 		}
 
 		auto redis = connector_->get_redis();

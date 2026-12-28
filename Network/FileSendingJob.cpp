@@ -1,11 +1,12 @@
 #include "FileSendingJob.h"
 
 #include "File.h"
-#include "Logger.h"
+#include "NetworkConstexpr.h"
 #include "Combiner.h"
 #include "Converter.h"
 
-#include <format>
+#include <filesystem>
+#include <locale>
 
 using namespace Thread;
 using namespace Utilities;
@@ -13,13 +14,29 @@ using namespace Utilities;
 namespace Network
 {
 	FileSendingJob::FileSendingJob(const std::vector<uint8_t>& file_information,
-								   const std::function<std::expected<void, std::string>(
-									   DataModes, const std::vector<uint8_t>&)>& callback)
+								   const std::function<std::expected<void, std::string>(DataModes, const std::vector<uint8_t>&)>& callback)
 		: Job(JobPriorities::Low, file_information, "FileSendingJob"), sending_callback_(callback)
 	{
 	}
 
 	FileSendingJob::~FileSendingJob(void) {}
+
+	auto FileSendingJob::make_packet(const std::vector<uint8_t>& guid,
+									 const std::vector<uint8_t>& index,
+									 const std::vector<uint8_t>& message,
+									 const std::vector<uint8_t>* contents) -> std::vector<uint8_t>
+	{
+		std::vector<uint8_t> data;
+		Combiner::append(data, guid);
+		Combiner::append(data, { static_cast<uint8_t>(contents ? FileModes::Success : FileModes::Failure) });
+		Combiner::append(data, index);
+		Combiner::append(data, message);
+		if (contents)
+		{
+			Combiner::append(data, *contents);
+		}
+		return data;
+	}
 
 	auto FileSendingJob::working(void) -> std::expected<void, std::string>
 	{
@@ -28,7 +45,7 @@ namespace Network
 			return std::unexpected("cannot complete FileSendingJob with null callback");
 		}
 
-		auto file_information = get_data();
+		const auto& file_information = get_data();
 		if (file_information.empty())
 		{
 			return std::unexpected("cannot complete FileSendingJob with null data");
@@ -40,29 +57,19 @@ namespace Network
 		auto file_path = Converter::to_string(Combiner::divide(file_information, index));
 		auto file_message = Combiner::divide(file_information, index);
 
-		File source;
-		source.open(file_path, std::ios::in | std::ios::binary, std::locale(""));
-		const auto source_data = source.read_bytes();
-		source.close();
-
-		if (!source_data)
+		std::error_code error;
+		const auto size = std::filesystem::file_size(file_path, error);
+		if (!error && size < MAX_FRAME_SIZE)
 		{
-			std::vector<uint8_t> data;
-			Combiner::append(data, guid);
-			Combiner::append(data, { (uint8_t)FileModes::Failure });
-			Combiner::append(data, file_index);
-			Combiner::append(data, file_message);
-
-			return sending_callback_(DataModes::File, data);
+			File source(file_path, std::ios::in | std::ios::binary, std::locale{});
+			auto contents = source.read_bytes(0, static_cast<size_t>(size) + 1);
+			if (contents && contents->size() == size && sending_callback_(DataModes::File, make_packet(guid, file_index, file_message, &*contents)))
+			{
+				return {};
+			}
 		}
 
-		std::vector<uint8_t> data;
-		Combiner::append(data, guid);
-		Combiner::append(data, { (uint8_t)FileModes::Success });
-		Combiner::append(data, file_index);
-		Combiner::append(data, file_message);
-		Combiner::append(data, source_data.value());
-
-		return sending_callback_(DataModes::File, data);
+		// The receiver counts a result for every index, including frames rejected during encoding.
+		return sending_callback_(DataModes::File, make_packet(guid, file_index, file_message, nullptr));
 	}
 }

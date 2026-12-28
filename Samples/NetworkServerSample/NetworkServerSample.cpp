@@ -5,26 +5,26 @@
 #include <iostream>
 
 #include "ArgumentParser.h"
+#include "SampleOptions.h"
 #include "Converter.h"
 #include "Logger.h"
 #include "NetworkServer.h"
 
 #include <expected>
+#include <filesystem>
 #include <format>
 
-#include <tuple>
+#include <algorithm>
 #include <memory>
-#include <signal.h>
+#include <csignal>
+#include <boost/asio/signal_set.hpp>
 #include <string>
 #include <optional>
 
 using namespace Network;
 using namespace Utilities;
 
-auto register_signal(void) -> void;
-auto signal_callback(int32_t signum) -> void;
-
-auto parse_arguments(ArgumentParser& arguments) -> void;
+auto parse_arguments(const ArgumentParser& arguments) -> bool;
 
 std::shared_ptr<NetworkServer> server_ = nullptr;
 
@@ -51,7 +51,10 @@ uint32_t maintenance_interval_sec_cli_ = 5;
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
 	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
+	if (!parse_arguments(arguments))
+	{
+		return 1;
+	}
 
 	Logger::handle().file_mode(write_file_);
 	Logger::handle().console_mode(write_console_);
@@ -60,7 +63,8 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 	Logger::handle().start("NetworkServerSample");
 
-	register_signal();
+	boost::asio::io_context control;
+	boost::asio::signal_set signals(control, SIGINT, SIGTERM);
 
 	server_ = std::make_shared<NetworkServer>("SampleServer", high_priority_count_, normal_priority_count_, low_priority_count_);
 	server_->register_key("test_key");
@@ -104,9 +108,14 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 			return server_->send_message(message, id, sub_id);
 		});
 	server_->received_file_callback(
-		[](const std::string& id, const std::string& sub_id, const std::string& message,
-		   const std::vector<uint8_t>& file_path) -> std::expected<void, std::string>
+		[](const std::string& id, const std::string& sub_id, const std::string& message, const std::vector<uint8_t>& file_path) -> std::expected<void, std::string>
 		{
+			std::error_code error;
+			std::filesystem::remove(Converter::to_string(file_path), error);
+			if (error)
+			{
+				Logger::handle().write(LogTypes::Warning, std::format("cannot remove received file: {}", error.message()));
+			}
 			if (server_ == nullptr)
 			{
 				return std::unexpected("server has no handle");
@@ -131,125 +140,56 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		});
 
 #ifdef USE_ENCRYPT_MODULE
-    server_->encrypt_mode(true);
+	server_->encrypt_mode(true);
 #endif
 
-    // Enable/disable heartbeat via CLI (default: enabled, 5s)
-    server_->heartbeat_mode(heartbeat_enable_, heartbeat_interval_sec_cli_);
-    server_->heartbeat_tolerance(heartbeat_missed_tolerance_cli_);
-    // Configure maintenance (session cleaner) interval
-    server_->maintenance_interval(maintenance_interval_sec_cli_);
-    server_->start(server_port_, buffer_size_);
-	server_->wait_stop();
+	// Enable/disable heartbeat via CLI (default: enabled, 5s)
+	server_->heartbeat_mode(heartbeat_enable_, heartbeat_interval_sec_cli_);
+	server_->heartbeat_tolerance(heartbeat_missed_tolerance_cli_);
+	// Configure maintenance (session cleaner) interval
+	server_->maintenance_interval(maintenance_interval_sec_cli_);
+	auto started = server_->start(server_port_, buffer_size_);
+	if (started)
+	{
+		signals.async_wait([&](const boost::system::error_code&, int) { server_->stop(); });
+		control.run();
+	}
+	else
+	{
+		Logger::handle().write(LogTypes::Error, std::format("server start failed: {}", started.error()));
+	}
 	server_.reset();
 
 	Logger::handle().stop();
 	Logger::destroy();
 
-	return 0;
+	return started ? 0 : 1;
 }
 
-auto register_signal(void) -> void
+auto parse_arguments(const ArgumentParser& arguments) -> bool
 {
-	signal(SIGINT, signal_callback);
-	signal(SIGILL, signal_callback);
-	signal(SIGABRT, signal_callback);
-	signal(SIGFPE, signal_callback);
-	signal(SIGSEGV, signal_callback);
-	signal(SIGTERM, signal_callback);
-}
-
-auto deregister_signal(void) -> void
-{
-	signal(SIGINT, nullptr);
-	signal(SIGILL, nullptr);
-	signal(SIGABRT, nullptr);
-	signal(SIGFPE, nullptr);
-	signal(SIGSEGV, nullptr);
-	signal(SIGTERM, nullptr);
-}
-
-auto signal_callback(int32_t signum) -> void
-{
-	deregister_signal();
-
-	if (server_ == nullptr)
+	if (arguments.to_string("--server_port"))
 	{
-		return;
+		server_port_ = arguments.to_ushort("--server_port").value_or(0);
+	}
+	if (!server_port_)
+	{
+		std::cerr << "--server_port must be an integer from 1 to 65535.\n";
+		return false;
 	}
 
-	server_->stop();
-}
-
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-    auto ushort_target = arguments.to_ushort("--server_port");
-    if (ushort_target != std::nullopt)
-    {
-        server_port_ = ushort_target.value();
-    }
-
-	ushort_target = arguments.to_ushort("--high_priority_count");
-	if (ushort_target != std::nullopt)
+	heartbeat_enable_ = arguments.to_bool("--heartbeat_enable").value_or(heartbeat_enable_);
+	if (!Samples::parse_count(arguments, "--heartbeat_interval", heartbeat_interval_sec_cli_)
+		|| !Samples::parse_count(arguments, "--heartbeat_missed", heartbeat_missed_tolerance_cli_)
+		|| !Samples::parse_count(arguments, "--maintenance_interval", maintenance_interval_sec_cli_))
 	{
-		high_priority_count_ = ushort_target.value();
+		return false;
 	}
+	heartbeat_interval_sec_cli_ = std::max<uint32_t>(1, heartbeat_interval_sec_cli_);
+	heartbeat_missed_tolerance_cli_ = std::max<uint32_t>(1, heartbeat_missed_tolerance_cli_);
+	maintenance_interval_sec_cli_ = std::max<uint32_t>(1, maintenance_interval_sec_cli_);
 
-	ushort_target = arguments.to_ushort("--normal_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		normal_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--low_priority_count");
-	if (ushort_target != std::nullopt)
-	{
-		low_priority_count_ = ushort_target.value();
-	}
-
-	ushort_target = arguments.to_ushort("--write_interval");
-	if (ushort_target != std::nullopt)
-	{
-		write_interval_ = ushort_target.value();
-	}
-
-	auto int_target = arguments.to_int("--write_console_log");
-	if (int_target != std::nullopt)
-	{
-		write_console_ = (LogTypes)int_target.value();
-	}
-
-    int_target = arguments.to_int("--write_file_log");
-    if (int_target != std::nullopt)
-    {
-        write_file_ = (LogTypes)int_target.value();
-    }
-
-    // Heartbeat options
-    auto bool_target = arguments.to_bool("--heartbeat_enable");
-    if (bool_target != std::nullopt)
-    {
-        heartbeat_enable_ = bool_target.value();
-    }
-
-    auto uint_target = arguments.to_uint("--heartbeat_interval");
-    if (uint_target != std::nullopt)
-    {
-        // minimum 1 second to avoid zero
-        heartbeat_interval_sec_cli_ = std::max<uint32_t>(1, uint_target.value());
-    }
-
-    uint_target = arguments.to_uint("--heartbeat_missed");
-    if (uint_target != std::nullopt)
-    {
-        // minimum 1
-        heartbeat_missed_tolerance_cli_ = std::max<uint32_t>(1, uint_target.value());
-    }
-
-    // Maintenance interval option
-    uint_target = arguments.to_uint("--maintenance_interval");
-    if (uint_target != std::nullopt)
-    {
-        maintenance_interval_sec_cli_ = std::max<uint32_t>(1, uint_target.value());
-    }
+	return Samples::parse_log_levels(arguments, write_console_, write_file_) && Samples::parse_count(arguments, "--high_priority_count", high_priority_count_)
+		   && Samples::parse_count(arguments, "--normal_priority_count", normal_priority_count_)
+		   && Samples::parse_count(arguments, "--low_priority_count", low_priority_count_) && Samples::parse_count(arguments, "--write_interval", write_interval_);
 }

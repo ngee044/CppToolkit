@@ -2,11 +2,11 @@
 
 #include "JobPriorities.h"
 
-#include <atomic>
+#include <cstdint>
 #include <expected>
-#include <future>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace Thread
@@ -25,6 +25,7 @@ namespace Thread
 		auto uncompleted_jobs(const std::string& backup_folder) -> std::vector<std::vector<uint8_t>>;
 		auto push(std::shared_ptr<Job> job) -> std::expected<void, std::string>;
 		auto push(std::shared_ptr<ThreadWorker> worker) -> void;
+		auto add_worker(std::shared_ptr<ThreadWorker> worker) -> std::expected<void, std::string>;
 		auto remove_workers(JobPriorities priority) -> std::expected<size_t, std::string>;
 
 		auto lock(bool lock_condition) -> void;
@@ -43,8 +44,8 @@ namespace Thread
 		auto notify_callback(JobPriorities priority) -> void;
 
 	private:
-		std::atomic_bool pause_;
-		std::atomic_bool working_;
+		bool pause_ = false;
+		bool working_ = false;
 		std::mutex mutex_;
 		std::mutex lifecycle_mutex_;
 		std::string thread_title_;
