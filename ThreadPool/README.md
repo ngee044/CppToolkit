@@ -48,7 +48,7 @@ class Job {
 
 	# working(void)* expected~void, string~
 
-	- callback_safe_caller(const function~expected~void, string~()~&) expected~void, string~
+	- callback_safe_caller(void) expected~void, string~
 
 	- string title_
 	- bool use_time_stamp_
@@ -80,16 +80,16 @@ class JobPool {
 	+ job_pool_title(const string&) void
 	+ job_pool_title(void) const string
 
-	+ job_count(vector~JobPriorities~&) const size_t
+	+ job_count(const vector~JobPriorities~&) const size_t
 
 	+ lock(bool) void
 	+ lock(void) const bool
 
 	- mutex mutex_
 	- string job_pool_title_
-	- atomic_bool lock_condition_
+	- bool lock_condition_
 	- function~void(JobPriorities)~ notify_callback_
-	- map backup_extensions_
+	- discard_queued(bool) void
 	- map job_queues_
 }
 
@@ -109,24 +109,26 @@ class ThreadWorker {
 	+ worker_title(const string&) void
 	+ worker_title(void) string
 
-	+ priorities(void) const vector~JobPriorities~&
+	+ priorities(void) vector~JobPriorities~
 	+ priorities(const vector~JobPriorities~&) void
 
-	- run(void) void
-	- do_run(shared_ptr~Job~) bool
-	- check_condition(void) bool
-
-	- has_job(void) bool
+	- attach(const shared_ptr~JobPool~&, bool, string) bool
+	- launch(bool) expected~void, string_view~
+	- activate(void) void
+	- request_stop(void) void
+	- remove_priority(JobPriorities) bool
+	- run(stop_token) void
+	- do_run(const shared_ptr~Job~&) bool
 
 	- mutex mutex_
-	- atomic_bool pause_
-	- atomic_bool thread_stop_
-	- unique_ptr~promise~bool~~ promise_
+	- bool pause_
+	- bool stopping_
+	- bool deferred_
 	- weak_ptr~JobPool~ job_pool_
 	- string thread_worker_title_
-	- condition_variable condition_
-	- unique_ptr~thread~ thread_
+	- condition_variable_any condition_
 	- vector~JobPriorities~ priorities_
+	- jthread thread_
 }
 
 class ThreadPool {
@@ -138,7 +140,8 @@ class ThreadPool {
 	+ uncompleted_jobs(const string&) vector~vector~uint8_t~~
 	+ push(shared_ptr~Job~) expected~void, string~
 	+ push(shared_ptr~ThreadWorker~) void
-	+ remove_workers(JobPriorities) tuple~size_t, optional~string~~
+	+ add_worker(shared_ptr~ThreadWorker~) expected~void, string~
+	+ remove_workers(JobPriorities) expected~size_t, string~
 
 	+ lock(bool) void
 	+ lock(void) bool
@@ -154,9 +157,10 @@ class ThreadPool {
 
 	# notify_callback(JobPriorities) void
 
-	- atomic_bool pause_
-	- atomic_bool working_
+	- bool pause_
+	- bool working_
 	- mutex mutex_
+	- mutex lifecycle_mutex_
 	- string thread_title_
 	- shared_ptr~JobPool~ job_pool_
 	- vector~shared_ptr~ThreadWorker~~ thread_workers_
@@ -170,138 +174,24 @@ ThreadPool "1" --> "1" JobPool
 ```
 
 
-- JobPool에서 사용된 두가지 map은 다음과 같은 자료형으로 구성됩니다.
-```
-std::map<std::string, JobPriorities> backup_extensions_
-std::map<JobPriorities, std::deque<std::shared_ptr<Job>>> job_queues_
-```
+## ThreadPool 사용법
 
-ThreadPool 사용법
-``` C++
-#include <iostream>
+CMake에서 `Thread` 타깃을 링크합니다. [ThreadSample](../Samples/ThreadSample/ThreadSample.cpp)은 워커 등록, 시작, 워커 제거, 작업 등록, 종료 순서를 보여 줍니다.
 
-#include "Job.h"
-#include "Logger.h"
-#include "Converter.h"
-#include "ThreadPool.h"
-#include "ThreadWorker.h"
-#include "ArgumentParser.h"
+1. `Thread::ThreadWorker`에 처리할 우선순위를 순서대로 지정하고 `ThreadPool::push(worker)` 또는 `add_worker(worker)`로 등록합니다. 빈 우선순위 목록은 시작할 수 없습니다. 워커 하나는 한 풀에만 등록합니다. 같은 풀에 같은 워커를 다시 등록해도 워커 수는 늘지 않습니다.
+2. `start()` 결과를 검사합니다. 워커 생성이 모두 성공한 뒤 처리를 시작하므로 시작에 실패한 경우에도 대기 작업은 유지됩니다. 시작 전에 넣은 작업도 처리할 수 있으며 실행 중 다시 시작하면 오류를 반환합니다.
+3. `push(job)`의 반환값은 등록 결과입니다. 작업 콜백은 `std::expected<void, std::string>`을 반환합니다. 처리 실패는 워커가 기록합니다.
+4. 풀 외부에서 `stop()`을 호출합니다. 종료 후 워커를 재사용하려면 `start()`를 호출합니다.
 
-#include <format>
+| 호출 | 동작 |
+|---|---|
+| `push(worker)` | 반환형은 `void`입니다. 등록 실패 시 경고 로그를 남깁니다. |
+| `add_worker(worker)` | `std::expected<void, std::string>`으로 등록 결과를 반환합니다. 실행 중인 풀에 추가할 때는 새 워커를 즉시 시작하고, 시작에 실패하면 등록을 취소합니다. |
+| `pause(true)` / `pause(false)` | 새 작업을 꺼내는 동작을 중지하거나 재개합니다. |
+| `stop(false)` 또는 `stop()` | 일시 정지 중에도 모든 워커를 먼저 깨운 뒤 각 워커가 처리할 수 있는 대기 작업을 마칠 때까지 기다립니다. |
+| `stop(true)` | 대기 작업을 버리고 이미 실행 중인 콜백이 끝나기를 기다립니다. |
+| `remove_workers(priority)` | 해당 우선순위의 대기 작업을 지우고 워커의 담당 목록에서 그 우선순위를 제거합니다. 담당 목록이 빈 워커는 종료합니다. |
 
-using namespace Utilities;
-using namespace Thread;
+`ThreadWorker::priorities()`는 변경 중인 내부 목록을 참조하지 않도록 호출 시점의 복사본을 반환합니다. 반환값을 `auto&`로 받던 코드는 `auto`로 바꾸고, 라이브러리와 사용하는 프로그램을 함께 다시 빌드하세요.
 
-auto parse_arguments(ArgumentParser& arguments) -> void;
-
-bool write_file_ = false;
-bool write_console_ = true;
-LogTypes type_ = LogTypes::Information;
-
-bool write_high_data(void)
-{
-	Logger::handle().write(LogTypes::Information, "High");
-
-	return true;
-}
-
-bool write_normal_data(void)
-{
-	Logger::handle().write(LogTypes::Information, "Normal");
-
-	return true;
-}
-
-bool write_low_data(void)
-{
-	Logger::handle().write(LogTypes::Information, "Low");
-
-	return true;
-}
-
-bool write_data(const std::vector<uint8_t>& data)
-{
-	Logger::handle().write(LogTypes::Information, Converter::to_string(data));
-
-	return true;
-}
-
-class WriteJob : public Job
-{
-public:
-	WriteJob(const JobPriorities& priority, const std::vector<uint8_t>& data)
-		: Job(priority, data)
-	{
-	}
-
-protected:
-	bool working(void) override
-	{
-		Logger::handle().write(LogTypes::Information, Converter::to_string(get_data()));
-
-		return true;
-	}
-};
-
-auto main(int32_t argc, char* argv[]) -> int32_t
-{
-	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
-
-	Logger::handle().target_type(type_);
-	Logger::handle().file_mode(write_file_);
-	Logger::handle().console_mode(write_console_);
-	Logger::handle().log_root(arguments.program_folder());
-
-	Logger::handle().start(L"ThreadSample");
-
-	ThreadPool pool;
-	pool.push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::High }));
-	pool.push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::Normal }));
-	pool.push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::Low }));
-
-	for (int32_t i = 0; i < 10000; ++i)
-	{
-		pool.push(std::make_shared<Job>(JobPriorities::High, &write_high_data));
-		pool.push(std::make_shared<Job>(JobPriorities::Normal, &write_normal_data));
-		pool.push(std::make_shared<Job>(JobPriorities::Low, &write_low_data));
-
-		pool.push(std::make_shared<Job>(JobPriorities::High, Converter::to_array(std::format("high_{}", i)), &write_data));
-		pool.push(std::make_shared<Job>(JobPriorities::Normal, Converter::to_array(std::format("normal_{}", i)), &write_data));
-		pool.push(std::make_shared<Job>(JobPriorities::Low, Converter::to_array(std::format("low_{}", i)), &write_data));
-
-		pool.push(std::make_shared<WriteJob>(JobPriorities::High, Converter::to_array(std::format("write_job_high_{}", i))));
-		pool.push(std::make_shared<WriteJob>(JobPriorities::Normal, Converter::to_array(std::format("write_job_normal_{}", i))));
-		pool.push(std::make_shared<WriteJob>(JobPriorities::Low, Converter::to_array(std::format("write_job_low_{}", i))));
-	}
-
-	pool.start();
-	pool.stop();
-
-	Logger::handle().stop();
-	Logger::destroy();
-
-	return 0;
-}
-
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-	auto int_target = arguments.to_int("--logging_level");
-	if (int_target != std::nullopt)
-	{
-		type_ = (LogTypes)int_target.value();
-	}
-
-	auto bool_target = arguments.to_bool("--write_console_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_console_ = bool_target.value();
-	}
-
-	bool_target = arguments.to_bool("--write_file_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_file_ = bool_target.value();
-	}
-}
-```
+워커는 `std::jthread`와 `std::stop_token`으로 대기를 끝냅니다. 작업 콜백은 직접 반환해야 하므로 상주 작업에는 별도 종료 신호가 필요합니다. 같은 풀의 콜백 안에서 자신의 풀을 시작·종료하거나 워커를 제거하지 마세요. 종료 중에는 새 작업 등록이 실패합니다. 자세한 검증 절차는 [로컬 테스트 하네스](../docs/harness/README.md)를 참고하세요.

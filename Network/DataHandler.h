@@ -10,6 +10,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/bind_executor.hpp>
 
+#include <functional>
 #include <memory>
 #include <vector>
 #include <expected>
@@ -18,6 +19,7 @@
 
 namespace Network
 {
+	class FileManager;
 	class DataHandler
 	{
 	public:
@@ -65,9 +67,12 @@ namespace Network
 		auto alive(void) const -> bool;
 
 	protected:
+		auto finish_handshake(ConnectConditions result) -> bool;
+		auto handle_file(const std::vector<uint8_t>& data, FileManager& manager, const std::function<void(const std::string&, const std::vector<uint8_t>&)>& callback)
+			-> std::expected<void, std::string>;
 		auto sub_id(const std::string& new_id) -> void;
 
-		auto create_thread_pool(const std::string& thread_pool_title) -> void;
+		auto create_thread_pool(const std::string& thread_pool_title) -> std::expected<void, std::string>;
 		auto thread_pool(void) -> std::shared_ptr<Thread::ThreadPool>;
 		auto destroy_thread_pool(void) -> void;
 
@@ -89,19 +94,17 @@ namespace Network
 		virtual auto received_data(DataModes mode, const std::vector<uint8_t>& data) -> std::expected<void, std::string> = 0;
 
 	private:
-		auto create_receiving_buffers(size_t size) -> void;
-		auto destroy_receiving_buffers(void) -> void;
+		auto read_exactly(size_t size, std::function<void(const uint8_t*)> next) -> void;
 
-		auto compress_message(const std::vector<uint8_t>& data) -> std::expected<void, std::string>;
+		auto encode_frame(DataModes mode, const std::vector<uint8_t>& data) -> std::expected<std::vector<uint8_t>, std::string>;
+		auto enqueue_frame(const std::shared_ptr<Thread::ThreadPool>& pool,
+						   DataModes mode,
+						   const std::vector<uint8_t>& data,
+						   const std::vector<std::shared_ptr<Thread::Job>>& files = {}) -> std::expected<void, std::string>;
 		auto decompress_message(const std::vector<uint8_t>& data) -> std::expected<void, std::string>;
 
-#ifdef USE_ENCRYPT_MODULE
-		auto encrypt_message(const std::vector<uint8_t>& data) -> std::expected<void, std::string>;
-		auto decrypt_message(const std::vector<uint8_t>& data) -> std::expected<void, std::string>;
-#endif
-
 	protected:
-		std::mutex mutex_;
+		mutable std::mutex mutex_;
 
 	private:
 		std::string id_;
@@ -124,7 +127,7 @@ namespace Network
 		std::shared_ptr<boost::asio::strand<boost::asio::any_io_executor>> strand_;
 		std::weak_ptr<void> self_guard_;
 
-		uint8_t* receiving_buffers_;
+		std::shared_ptr<uint8_t[]> receiving_buffers_;
 		std::vector<uint8_t> start_code_tag_;
 		std::vector<uint8_t> end_code_tag_;
 		std::vector<uint8_t> received_data_;

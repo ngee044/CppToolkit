@@ -1,67 +1,66 @@
 #include "Converter.h"
 
-#include <codecvt>
-#include <format>
-#include <string>
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <ranges>
+
+#include <boost/nowide/utf/utf.hpp>
 
 #ifdef USE_ENCRYPT_MODULE
-#ifdef TEST
-#include "boost/archive/iterators/binary_from_base64.hpp"
-#include "boost/archive/iterators/base64_from_binary.hpp"
-#include "boost/archive/iterators/transform_width.hpp"
-#include "boost/algorithm/string.hpp"
-#else
 #include "cryptopp/base64.h"
 
 using namespace CryptoPP;
 #endif
-#endif
 
 namespace Utilities
 {
+	namespace
+	{
+		template <typename Output, typename Input> auto convert_utf(const std::basic_string<Input>& value) -> std::basic_string<Output>
+		{
+			namespace utf = boost::nowide::utf;
+			std::basic_string<Output> result;
+			result.reserve(value.size());
+			auto current = value.begin();
+			while (current != value.end())
+			{
+				const auto first = current;
+				auto code = utf::utf_traits<Input>::decode(current, value.end());
+				if (code == utf::illegal || code == utf::incomplete)
+				{
+					// decode can consume the first valid character after an invalid sequence.
+					if (current - first > 1 && utf::utf_traits<Input>::is_lead(current[-1]))
+					{
+						--current;
+					}
+					code = U'\ufffd';
+				}
+				utf::utf_traits<Output>::encode(code, std::back_inserter(result));
+			}
+			return result;
+		}
+	}
+
 	auto Converter::split(const std::string& source, const std::string& token) -> std::vector<std::string>
 	{
-		if (source.empty() == true)
+		if (source.empty())
 		{
 			return {};
 		}
-
-		size_t offset = 0;
-		size_t last_offset = 0;
-		std::vector<std::string> result = {};
-		std::string temp;
-
-		while (true)
-		{
-			offset = source.find(token, last_offset);
-			if (offset == std::string::npos)
-			{
-				break;
-			}
-
-			temp = source.substr(last_offset, offset - last_offset);
-			if (!temp.empty())
-			{
-				result.push_back(temp);
-			}
-
-			last_offset = offset + token.size();
-		}
-
-		if (last_offset != 0 && last_offset != std::string::npos)
-		{
-			temp = source.substr(last_offset, offset - last_offset);
-			if (!temp.empty())
-			{
-				result.push_back(temp);
-			}
-		}
-
-		if (last_offset == 0)
+		if (token.empty())
 		{
 			return { source };
 		}
 
+		std::vector<std::string> result;
+		for (auto part : std::views::split(source, token))
+		{
+			if (!part.empty())
+			{
+				result.emplace_back(part.begin(), part.end());
+			}
+		}
 		return result;
 	}
 
@@ -69,229 +68,56 @@ namespace Utilities
 
 	auto Converter::replace2(const std::string& source, const std::string& token, const std::string& target) -> const std::string
 	{
-		if (source.empty() == true)
-		{
-			return "";
-		}
-
-		size_t offset = 0;
-		size_t last_offset = 0;
-		std::string result;
-
-		while (true)
-		{
-			offset = source.find(token, last_offset);
-			if (offset == std::string::npos)
-			{
-				break;
-			}
-
-			result += source.substr(last_offset, offset - last_offset);
-			result += target;
-
-			last_offset = offset + token.size();
-		}
-
-		if (last_offset != 0 && last_offset != std::string::npos)
-		{
-			result += source.substr(last_offset, offset - last_offset);
-		}
-
-		if (last_offset == 0)
+		if (source.empty() || token.empty())
 		{
 			return source;
 		}
 
+		std::string result;
+		result.reserve(source.size());
+		for (auto part : std::views::split(source, token))
+		{
+			if (part.begin() != source.begin())
+			{
+				result.append(target);
+			}
+			result.append(part.begin(), part.end());
+		}
 		return result;
 	}
 
-	auto Converter::to_u32string(const std::u16string& value, std::locale target_locale) -> std::u32string
-	{
-		return to_u32string(to_string(value, target_locale), target_locale);
-	}
+	// Keep the locale parameter for existing callers. Unicode encodings do not depend on the process locale.
+	auto Converter::to_u32string(const std::u16string& value, std::locale) -> std::u32string { return convert_utf<char32_t>(value); }
 
-	auto Converter::to_u32string(const std::wstring& value, std::locale target_locale) -> std::u32string
-	{
-#ifdef WSTRING_IS_U16STRING
-		return to_u32string(to_string(convert(value), target_locale), target_locale);
-#else
-		return to_u32string(to_string(value, target_locale), target_locale);
-#endif
-	}
+	auto Converter::to_u32string(const std::wstring& value, std::locale) -> std::u32string { return convert_utf<char32_t>(value); }
 
-	auto Converter::to_u32string(const std::string& value, std::locale target_locale) -> std::u32string
-	{
-		if (value.empty())
-		{
-			return std::u32string();
-		}
+	auto Converter::to_u32string(const std::string& value, std::locale) -> std::u32string { return convert_utf<char32_t>(value); }
 
-		typedef std::codecvt<char32_t, char, mbstate_t> codecvt_t;
-		codecvt_t const& codecvt = std::use_facet<codecvt_t>(target_locale);
+	auto Converter::to_u16string(const std::u32string& value, std::locale) -> std::u16string { return convert_utf<char16_t>(value); }
 
-		mbstate_t state;
-		memset(&state, 0, sizeof(mbstate_t));
+	auto Converter::to_u16string(const std::wstring& value, std::locale) -> std::u16string { return convert_utf<char16_t>(value); }
 
-		std::vector<char32_t> result(value.size() + 1);
-		char const* in_text = value.data();
-		char32_t* out_text = &result[0];
-		codecvt_t::result condition = codecvt.in(state, in_text, in_text + value.size(), in_text, out_text, out_text + result.size(), out_text);
+	auto Converter::to_u16string(const std::string& value, std::locale) -> std::u16string { return convert_utf<char16_t>(value); }
 
-		return std::u32string(result.data());
-	}
+	auto Converter::to_wstring(const std::u32string& value, std::locale) -> std::wstring { return convert_utf<wchar_t>(value); }
 
-	auto Converter::to_u16string(const std::u32string& value, std::locale target_locale) -> std::u16string
-	{
-		return to_u16string(to_string(value, target_locale), target_locale);
-	}
+	auto Converter::to_wstring(const std::u16string& value, std::locale) -> std::wstring { return convert_utf<wchar_t>(value); }
 
-	auto Converter::to_u16string(const std::wstring& value, std::locale target_locale) -> std::u16string
-	{
-		return to_u16string(to_string(value, target_locale), target_locale);
-	}
+	auto Converter::to_wstring(const std::string& value, std::locale) -> std::wstring { return convert_utf<wchar_t>(value); }
 
-	auto Converter::to_u16string(const std::string& value, std::locale target_locale) -> std::u16string
-	{
-		if (value.empty())
-		{
-			return std::u16string();
-		}
+	auto Converter::to_string(const std::u32string& value, std::locale) -> std::string { return convert_utf<char>(value); }
 
-		typedef std::codecvt<char16_t, char, mbstate_t> codecvt_t;
-		codecvt_t const& codecvt = std::use_facet<codecvt_t>(target_locale);
+	auto Converter::to_string(const std::u16string& value, std::locale) -> std::string { return convert_utf<char>(value); }
 
-		mbstate_t state;
-		memset(&state, 0, sizeof(mbstate_t));
-
-		std::vector<char16_t> result(value.size() + 1);
-		char const* in_text = value.data();
-		char16_t* out_text = &result[0];
-		codecvt_t::result condition = codecvt.in(state, in_text, in_text + value.size(), in_text, out_text, out_text + result.size(), out_text);
-
-		return std::u16string(result.data());
-	}
-
-	auto Converter::to_wstring(const std::u32string& value, std::locale target_locale) -> std::wstring
-	{
-		return to_wstring(to_string(value, target_locale), target_locale);
-	}
-
-	auto Converter::to_wstring(const std::u16string& value, std::locale target_locale) -> std::wstring
-	{
-		return to_wstring(to_string(value, target_locale), target_locale);
-	}
-
-	auto Converter::to_wstring(const std::string& value, std::locale target_locale) -> std::wstring
-	{
-#ifdef WSTRING_IS_U16STRING
-		return convert(to_u16string(value, target_locale));
-#else
-		if (value.empty())
-		{
-			return std::wstring();
-		}
-
-		typedef std::codecvt<wchar_t, char, mbstate_t> codecvt_t;
-		codecvt_t const& codecvt = std::use_facet<codecvt_t>(target_locale);
-
-		mbstate_t state;
-		memset(&state, 0, sizeof(mbstate_t));
-
-		std::vector<wchar_t> result(value.size() + 1);
-		char const* in_text = value.data();
-		wchar_t* out_text = &result[0];
-		codecvt_t::result condition = codecvt.in(state, in_text, in_text + value.size(), in_text, out_text, out_text + result.size(), out_text);
-
-		return std::wstring(result.data());
-#endif
-	}
-
-	auto Converter::to_string(const std::u32string& value, std::locale target_locale) -> std::string
-	{
-		if (value.empty())
-		{
-			return std::string();
-		}
-
-		typedef std::codecvt<char32_t, char, mbstate_t> codecvt_t;
-		codecvt_t const& codecvt = std::use_facet<codecvt_t>(target_locale);
-
-		mbstate_t state = mbstate_t();
-
-		std::vector<char> result((value.size() + 1) * codecvt.max_length());
-		char32_t const* in_text = value.data();
-		char* out_text = &result[0];
-
-		codecvt_t::result condition = codecvt.out(state, in_text, in_text + value.size(), in_text, out_text, out_text + result.size(), out_text);
-
-		return std::string(result.data());
-	}
-
-	auto Converter::to_string(const std::u16string& value, std::locale target_locale) -> std::string
-	{
-		if (value.empty())
-		{
-			return std::string();
-		}
-
-		typedef std::codecvt<char16_t, char, mbstate_t> codecvt_t;
-		codecvt_t const& codecvt = std::use_facet<codecvt_t>(target_locale);
-
-		mbstate_t state = mbstate_t();
-
-		std::vector<char> result((value.size() + 1) * codecvt.max_length());
-		char16_t const* in_text = value.data();
-		char* out_text = &result[0];
-
-		codecvt_t::result condition = codecvt.out(state, in_text, in_text + value.size(), in_text, out_text, out_text + result.size(), out_text);
-
-		return std::string(result.data());
-	}
-
-	auto Converter::to_string(const std::wstring& value, std::locale target_locale) -> std::string
-	{
-#ifdef WSTRING_IS_U16STRING
-		return to_string(convert(value));
-#else
-		if (value.empty())
-		{
-			return std::string();
-		}
-
-		typedef std::codecvt<wchar_t, char, mbstate_t> codecvt_t;
-		codecvt_t const& codecvt = std::use_facet<codecvt_t>(target_locale);
-
-		mbstate_t state = mbstate_t();
-
-		std::vector<char> result((value.size() + 1) * codecvt.max_length());
-		wchar_t const* in_text = value.data();
-		char* out_text = &result[0];
-
-		codecvt_t::result condition = codecvt.out(state, value.data(), value.data() + value.size(), in_text, &result[0], &result[0] + result.size(), out_text);
-
-		return std::string(&result[0], out_text);
-#endif
-	}
+	auto Converter::to_string(const std::wstring& value, std::locale) -> std::string { return convert_utf<char>(value); }
 
 	auto Converter::to_array(const std::u32string& value) -> std::vector<uint8_t> { return to_array(to_string(value)); }
 
 	auto Converter::to_array(const std::u16string& value) -> std::vector<uint8_t> { return to_array(to_string(value)); }
 
-	auto Converter::to_array(const std::wstring& value) -> std::vector<uint8_t>
-	{
-#ifdef WSTRING_IS_U16STRING
-		return to_array(to_string(convert(value)));
-#else
-		return to_array(to_string(value));
-#endif
-	}
+	auto Converter::to_array(const std::wstring& value) -> std::vector<uint8_t> { return to_array(to_string(value)); }
 
-	auto Converter::to_array(const std::string& value) -> std::vector<uint8_t>
-	{
-		std::string temp = const_cast<std::string&>(value);
-
-		return std::vector<uint8_t>(temp.data(), temp.data() + temp.size());
-	}
+	auto Converter::to_array(const std::string& value) -> std::vector<uint8_t> { return { value.begin(), value.end() }; }
 
 	auto Converter::to_u32string(const std::vector<uint8_t>& value) -> std::u32string { return to_u32string(to_string(value)); }
 
@@ -301,19 +127,13 @@ namespace Utilities
 
 	auto Converter::to_string(const std::vector<uint8_t>& value) -> std::string
 	{
-		if (value.empty())
+		constexpr std::array<uint8_t, 3> bom{ 0xef, 0xbb, 0xbf };
+		auto first = value.begin();
+		if (std::ranges::equal(value | std::views::take(bom.size()), bom))
 		{
-			return std::string();
+			first += bom.size();
 		}
-
-		// UTF-8 BOM
-		if (value.size() >= 3 && value[0] == 0xef && value[1] == 0xbb && value[2] == 0xbf)
-		{
-			return std::string((char*)value.data() + 3, value.size() - 3);
-		}
-
-		// UTF-8 no BOM
-		return std::string((char*)value.data(), value.size());
+		return { first, value.end() };
 	}
 
 #ifdef USE_ENCRYPT_MODULE
@@ -342,11 +162,5 @@ namespace Utilities
 
 		return decoded;
 	}
-#endif
-
-#ifdef WSTRING_IS_U16STRING
-	auto Converter::convert(const std::u16string& value) -> std::wstring { return std::wstring(value.begin(), value.end()); }
-
-	auto Converter::convert(const std::wstring& value) -> std::u16string { return std::u16string(value.begin(), value.end()); }
 #endif
 }

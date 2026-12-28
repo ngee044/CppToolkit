@@ -9,11 +9,9 @@
 #include "Logger.h"
 #include "Converter.h"
 #include "ArgumentParser.h"
+#include "SampleOptions.h"
 
 #include <format>
-
-#include "boost/json.hpp"
-#include "boost/json/parse.hpp"
 
 #include <tuple>
 #include <string>
@@ -46,7 +44,17 @@ std::vector<std::string> file_extensions_ = {};
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
 	ArgumentParser arguments(argc, argv);
+	if (!Samples::parse_log_levels(arguments, write_console_, write_file_))
+	{
+		return 1;
+	}
 	parse_arguments(arguments);
+
+	if (compress_mode && arguments.to_string("--file_extensions") && file_extensions_.empty())
+	{
+		std::cerr << "--file_extensions requires at least one extension.\n";
+		return 1;
+	}
 
 	if (!compress_mode && !decompress_mode)
 	{
@@ -76,6 +84,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	if (!success)
 	{
 		print_help_message();
+		return 1;
 	}
 
 	return 0;
@@ -89,7 +98,8 @@ auto compress_folder() -> bool
 		return false;
 	}
 
-	if (!std::filesystem::exists(source_folder))
+	std::error_code error;
+	if (!std::filesystem::is_directory(source_folder, error))
 	{
 		Logger::handle().write(LogTypes::Error, std::format("Source folder does not exist: {}", source_folder));
 		return false;
@@ -114,7 +124,8 @@ auto decompress_file() -> bool
 		return false;
 	}
 
-	if (!std::filesystem::exists(compressed_file))
+	std::error_code error;
+	if (!std::filesystem::is_regular_file(compressed_file, error))
 	{
 		Logger::handle().write(LogTypes::Error, std::format("Compressed file does not exist: {}", compressed_file));
 		return false;
@@ -133,22 +144,10 @@ auto decompress_file() -> bool
 
 auto parse_arguments(ArgumentParser& arguments) -> void
 {
-	auto int_target = arguments.to_int("--write_console_log");
-	if (int_target != std::nullopt)
-	{
-		write_console_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--write_file_log");
-	if (int_target != std::nullopt)
-	{
-		write_file_ = (LogTypes)int_target.value();
-	}
-
 	auto array_target = arguments.to_array("--file_extensions");
 	if (array_target != std::nullopt)
 	{
-		file_extensions_ = (std::vector<std::string>)array_target.value();
+		file_extensions_ = std::move(*array_target);
 	}
 
 	auto string_target = arguments.to_string("--source");
@@ -188,27 +187,27 @@ auto print_help_message() -> void
 	std::cout << "  FolderCompression [options]" << std::endl;
 	std::cout << std::endl;
 	std::cout << "Options:" << std::endl;
-	std::cout << "  --compress                  Enable compression mode" << std::endl;
-	std::cout << "  --decompress                Enable decompression mode" << std::endl;
+	std::cout << "  --compress true             Enable compression mode" << std::endl;
+	std::cout << "  --decompress true           Enable decompression mode" << std::endl;
 	std::cout << "  --source <folder>           Source folder to compress (required for compression)" << std::endl;
 	std::cout << "  --destination <folder>      Destination folder for decompression (required for decompression)" << std::endl;
 	std::cout << "  --compressed_file <file>    Compressed file path (required for both modes)" << std::endl;
-	std::cout << "  --write_console_log <level> Console log level (default: 5 in Debug, 3 in Release)" << std::endl;
+	std::cout << "  --write_console_log <level> Console log level (default: 6 in Debug, 4 in Release)" << std::endl;
 	std::cout << "  --write_file_log <level>    File log level (default: 0 - None)" << std::endl;
 	std::cout << "  --file_extensions <ext1,ext2,...> File extensions to include in compression (optional)" << std::endl;
 	std::cout << std::endl;
 	std::cout << "Examples:" << std::endl;
 	std::cout << "  Compress a folder:" << std::endl;
-	std::cout << "    FolderCompression --compress --source ./source_folder --compressed_file ./compressed.file" << std::endl;
+	std::cout << "    FolderCompression --compress true --source ./source_folder --compressed_file ./compressed.file" << std::endl;
 	std::cout << std::endl;
 	std::cout << "  Compress only specific file types:" << std::endl;
-	std::cout << "    FolderCompression --compress --source ./source_folder --compressed_file ./compressed.file --file_extensions txt,json,xml" << std::endl;
+	std::cout << "    FolderCompression --compress true --source ./source_folder --compressed_file ./compressed.file --file_extensions txt,json,xml" << std::endl;
 	std::cout << std::endl;
 	std::cout << "  Decompress a file:" << std::endl;
-	std::cout << "    FolderCompression --decompress --compressed_file ./compressed.file --destination ./destination_folder" << std::endl;
+	std::cout << "    FolderCompression --decompress true --compressed_file ./compressed.file --destination ./destination_folder" << std::endl;
 	std::cout << std::endl;
 	std::cout << "  Set console log level to Debug:" << std::endl;
-	std::cout << "    FolderCompression --compress --source ./source_folder --compressed_file ./compressed.file --write_console_log 4" << std::endl;
+	std::cout << "    FolderCompression --compress true --source ./source_folder --compressed_file ./compressed.file --write_console_log 5" << std::endl;
 	std::cout << std::endl;
 	std::cout << "Note:" << std::endl;
 	std::cout << "  - You must specify either --compress or --decompress mode." << std::endl;

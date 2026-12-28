@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.20)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
@@ -48,12 +48,13 @@ endif()
 add_library(${LIBRARY_NAME} ${HEADER_FILES} ${SOURCE_FILES})
 target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/Boost.cmake")
 find_package(Threads REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
-find_package(Boost REQUIRED COMPONENTS system filesystem json)
 find_package(efsw CONFIG REQUIRED)
 
-target_link_libraries(${LIBRARY_NAME} PUBLIC lz4::lz4 efsw::efsw ${CMAKE_DL_LIBS} Boost::filesystem Boost::system Boost::json)
+target_compile_features(${LIBRARY_NAME} PUBLIC cxx_std_23)
+target_link_libraries(${LIBRARY_NAME} PUBLIC Boost::json Threads::Threads lz4::lz4 efsw::efsw PRIVATE Boost::asio_core Boost::dll_std_fs Boost::nowide)
 if(USE_ENCRYPT_LIBS)
 	find_package(cryptopp CONFIG REQUIRED)
 	target_link_libraries(${LIBRARY_NAME} PUBLIC cryptopp::cryptopp)

@@ -9,10 +9,12 @@
 #include "aws/s3/model/PutObjectRequest.h"
 
 #include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/http/HttpResponse.h>
 #include <aws/core/endpoint/EndpointParameter.h>
 #include <aws/core/utils/memory/stl/AWSAllocator.h>
 #include <aws/core/utils/memory/stl/AWSStreamFwd.h>
 
+#include <array>
 #include <format>
 #include <fstream>
 
@@ -56,6 +58,10 @@ namespace AWSService
 		request.SetKey(object_name);
 
 		auto input_data = Aws::MakeShared<Aws::FStream>("SampleAllocationTag", file_name.c_str(), std::ios_base::in | std::ios_base::binary);
+		if (!*input_data)
+		{
+			return std::unexpected("Failed to open S3 upload source");
+		}
 
 		request.SetBody(input_data);
 
@@ -100,9 +106,26 @@ namespace AWSService
 			return std::unexpected(std::format("Failed to download file: {}", outcome.GetError().GetMessage().c_str()));
 		}
 
-		Aws::OFStream download_file;
-		download_file.open(file_name.c_str(), std::ios::out | std::ios::binary);
-		download_file << outcome.GetResultWithOwnership().GetBody().rdbuf();
+		Aws::OFStream output(file_name.c_str(), std::ios::out | std::ios::binary);
+		if (!output)
+		{
+			return std::unexpected("Failed to open S3 download destination");
+		}
+		auto result = outcome.GetResultWithOwnership();
+		auto& body = result.GetBody();
+		std::array<char, 64 * 1024> buffer;
+		while (body.read(buffer.data(), buffer.size()) || body.gcount() > 0)
+		{
+			if (!output.write(buffer.data(), body.gcount()))
+			{
+				return std::unexpected("Failed to write S3 download");
+			}
+		}
+		output.close();
+		if (!body.eof() || body.bad() || !output)
+		{
+			return std::unexpected("Failed to complete S3 download");
+		}
 
 		return {};
 	}
@@ -154,7 +177,8 @@ namespace AWSService
 			return true;
 		}
 
-		if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY)
+		// HEAD responses can omit the XML error body.
+		if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_KEY || outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND)
 		{
 			return false;
 		}
@@ -242,7 +266,7 @@ namespace AWSService
 			return true;
 		}
 
-		if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_BUCKET)
+		if (outcome.GetError().GetErrorType() == Aws::S3::S3Errors::NO_SUCH_BUCKET || outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND)
 		{
 			return false;
 		}
@@ -255,7 +279,7 @@ namespace AWSService
 		Aws::S3::Model::CreateBucketRequest request;
 		request.SetBucket(bucket_name);
 
-		if (client_config_.region == Aws::Region::US_EAST_1)
+		if (!client_config_.region.empty() && client_config_.region != Aws::Region::US_EAST_1)
 		{
 			Aws::S3::Model::CreateBucketConfiguration configuration;
 			configuration.WithLocationConstraint(Aws::S3::Model::BucketLocationConstraintMapper::GetBucketLocationConstraintForName(client_config_.region));

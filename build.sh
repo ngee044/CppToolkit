@@ -23,7 +23,6 @@ VCPKG_TOOLCHAIN="${VCPKG_TOOLCHAIN:-$SCRIPT_DIR/../vcpkg/scripts/buildsystems/vc
 CMAKE_ARGS=(
 	-S "$SCRIPT_DIR" -B "$BUILD_DIR" -G Ninja
 	-DCMAKE_TOOLCHAIN_FILE="$VCPKG_TOOLCHAIN"
-	-DVCPKG_OVERLAY_TRIPLETS="$SCRIPT_DIR/custom-triplets"
 	-DCMAKE_BUILD_TYPE=Release
 	-DBUILD_SHARED_LIBS=OFF
 )
@@ -40,8 +39,7 @@ fi
 
 # --- Reuse prebuilt vcpkg dependencies when available ----------------------
 # A clean build wipes build/, which would otherwise force vcpkg to rebuild every
-# dependency from source. Some ports (e.g. boost-context) can fail to build from
-# source in a given toolchain. If a populated vcpkg_installed/ tree already
+# dependency from source. If a populated vcpkg_installed/ tree already
 # exists, point vcpkg at it and skip the manifest install. Set FRESH_DEPS=1 to
 # force a normal manifest install (do this after changing vcpkg.json).
 # The reuse tree lives at the SOURCE root (vcpkg_installed/), not under build/, so it
@@ -66,6 +64,7 @@ if [ "${FRESH_DEPS:-0}" != "1" ] && [ -d "$INSTALLED_DIR" ] && [ -n "$(ls -A "$I
 		echo "[build.sh]          source-build vcpkg ports, then reuse the tree afterwards." >&2
 	fi
 else
+	CMAKE_ARGS+=( -DVCPKG_OVERLAY_TRIPLETS="$SCRIPT_DIR/custom-triplets" )
 	echo "[build.sh] Installing vcpkg dependencies from manifest into: $INSTALLED_DIR"
 fi
 

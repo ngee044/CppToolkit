@@ -4,20 +4,16 @@
 #include "Logger.h"
 #include "ThreadWorker.h"
 
-#include <expected>
-#include <format>
-
 #include <algorithm>
-#include <functional>
+#include <format>
+#include <optional>
+#include <utility>
 
 using namespace Utilities;
 
 namespace Thread
 {
-	ThreadPool::ThreadPool(const std::string& title)
-		: pause_(false), working_(false), thread_title_(title), job_pool_(std::make_shared<JobPool>(std::format("JobPool on {}", title)))
-	{
-	}
+	ThreadPool::ThreadPool(const std::string& title) : thread_title_(title), job_pool_(std::make_shared<JobPool>(std::format("JobPool on {}", title))) {}
 
 	ThreadPool::~ThreadPool(void)
 	{
@@ -28,6 +24,10 @@ namespace Thread
 			job_pool_->notify_callback(nullptr);
 		}
 
+		for (const auto& worker : thread_workers_)
+		{
+			worker->job_pool(nullptr);
+		}
 		thread_workers_.clear();
 		job_pool_.reset();
 
@@ -60,29 +60,42 @@ namespace Thread
 
 	auto ThreadPool::push(std::shared_ptr<ThreadWorker> worker) -> void
 	{
+		if (auto result = add_worker(std::move(worker)); !result)
+		{
+			Logger::handle().write(LogTypes::Warning, result.error());
+		}
+	}
+
+	auto ThreadPool::add_worker(std::shared_ptr<ThreadWorker> worker) -> std::expected<void, std::string>
+	{
 		if (worker == nullptr)
 		{
-			Logger::handle().write(LogTypes::Warning, "cannot push a null ThreadWorker");
-
-			return;
+			return std::unexpected("cannot push a null ThreadWorker");
 		}
 
-		auto priority = priority_string(worker->priorities());
-
-		std::scoped_lock<std::mutex> lock(mutex_);
-
-		thread_workers_.push_back(worker);
-
-		worker->job_pool(job_pool_);
-		worker->pause(pause_.load());
-		worker->worker_title(std::format("{} ThreadWorker on {}", priority, thread_title_));
-
-		Logger::handle().write(LogTypes::Parameter, std::format("pushed {} ThreadWorker on {}", priority, thread_title_));
-
-		if (working_.load())
+		std::scoped_lock lock(mutex_);
+		if (std::ranges::contains(thread_workers_, worker))
 		{
-			worker->start();
+			return {};
 		}
+
+		auto title = std::format("{} ThreadWorker on {}", priority_string(worker->priorities()), thread_title_);
+		thread_workers_.push_back(worker);
+		if (!worker->attach(job_pool_, pause_, std::move(title)))
+		{
+			thread_workers_.pop_back();
+			return std::unexpected("cannot add an active worker or a worker registered with another pool");
+		}
+		if (working_)
+		{
+			if (auto result = worker->launch(false); !result)
+			{
+				thread_workers_.pop_back();
+				worker->job_pool(nullptr);
+				return std::unexpected(std::format("cannot add worker to {}: {}", thread_title_, result.error()));
+			}
+		}
+		return {};
 	}
 
 	auto ThreadPool::remove_workers(JobPriorities priority) -> std::expected<size_t, std::string>
@@ -96,47 +109,34 @@ namespace Thread
 			return std::unexpected("cannot remove workers due to null JobPool");
 		}
 
-		job_pool_->clear(priority);
-
 		std::vector<std::shared_ptr<ThreadWorker>> workers_to_stop;
 		{
 			std::scoped_lock<std::mutex> lock(mutex_);
 
-			auto new_end = std::remove_if(thread_workers_.begin(), thread_workers_.end(),
-										  [priority, &workers_to_stop](const std::shared_ptr<ThreadWorker>& worker)
-										  {
-											  if (worker == nullptr)
-											  {
-												  return false;
-											  }
+			// No allocations during compaction, which moves shared_ptrs between slots.
+			workers_to_stop.reserve(thread_workers_.size());
+			std::erase_if(thread_workers_,
+						  [priority, &workers_to_stop](const auto& worker)
+						  {
+							  if (!worker->remove_priority(priority))
+							  {
+								  return false;
+							  }
+							  workers_to_stop.push_back(worker);
+							  return true;
+						  });
+		}
 
-											  auto priorities = worker->priorities();
-											  auto new_end = std::remove_if(priorities.begin(), priorities.end(),
-																			[priority](JobPriorities target) { return target == priority; });
-											  priorities.erase(new_end, priorities.end());
-											  worker->priorities(priorities);
-
-											  if (!priorities.empty())
-											  {
-												  return false;
-											  }
-
-											  workers_to_stop.push_back(worker);
-
-											  return true;
-										  });
-
-			if (workers_to_stop.size() == 0)
-			{
-				return std::unexpected("no worker to remove");
-			}
-
-			thread_workers_.erase(new_end, thread_workers_.end());
+		job_pool_->clear(priority);
+		if (workers_to_stop.empty())
+		{
+			return std::unexpected("no worker to remove");
 		}
 
 		for (auto& worker : workers_to_stop)
 		{
 			worker->stop();
+			worker->job_pool(nullptr);
 		}
 
 		return workers_to_stop.size();
@@ -179,69 +179,60 @@ namespace Thread
 
 		for (auto& worker : thread_workers_)
 		{
-			if (worker == nullptr)
-			{
-				continue;
-			}
-
 			worker->worker_title(title);
 		}
 	}
 
-	auto ThreadPool::thread_title(void) -> const std::string { return thread_title_; }
+	auto ThreadPool::thread_title(void) -> const std::string
+	{
+		std::scoped_lock lock(mutex_);
+		return thread_title_;
+	}
 
 	auto ThreadPool::start(void) -> std::expected<void, std::string>
 	{
-		std::scoped_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
-
-		std::vector<std::shared_ptr<ThreadWorker>> workers;
+		std::scoped_lock lifecycle_lock(lifecycle_mutex_);
+		std::scoped_lock lock(mutex_);
+		if (working_)
 		{
-			std::scoped_lock<std::mutex> lock(mutex_);
-
-			if (working_.load())
-			{
-				return std::unexpected("already started");
-			}
-
-			if (job_pool_ != nullptr)
-			{
-				std::weak_ptr<ThreadPool> weak_self = weak_from_this();
-				if (!weak_self.expired())
-				{
-					job_pool_->notify_callback(
-						[weak_self](JobPriorities priority)
-						{
-							if (auto self = weak_self.lock())
-							{
-								self->notify_callback(priority);
-							}
-						});
-				}
-				else
-				{
-					job_pool_->notify_callback([this](JobPriorities priority) { notify_callback(priority); });
-				}
-			}
-
-			workers = thread_workers_;
+			return std::unexpected("already started");
 		}
 
-		for (auto& worker : workers)
+		std::weak_ptr<ThreadPool> weak_self = weak_from_this();
+		if (!weak_self.expired())
 		{
-			if (worker == nullptr)
-			{
-				continue;
-			}
+			job_pool_->notify_callback(
+				[weak_self](JobPriorities priority)
+				{
+					if (auto self = weak_self.lock())
+					{
+						self->notify_callback(priority);
+					}
+				});
+		}
+		else
+		{
+			job_pool_->notify_callback([this](JobPriorities priority) { notify_callback(priority); });
+		}
 
-			auto result = worker->start();
-			if (!result)
+		// A failed launch must leave queued jobs untouched, including long-running jobs.
+		for (size_t i = 0; i < thread_workers_.size(); ++i)
+		{
+			if (auto result = thread_workers_[i]->launch(true); !result)
 			{
-				return std::unexpected(result.error());
+				while (i > 0)
+				{
+					thread_workers_[--i]->stop();
+				}
+				return std::unexpected(std::string(result.error()));
 			}
 		}
 
-		working_.store(true);
-
+		working_ = true;
+		for (const auto& worker : thread_workers_)
+		{
+			worker->activate();
+		}
 		return {};
 	}
 
@@ -249,50 +240,46 @@ namespace Thread
 	{
 		std::scoped_lock<std::mutex> lock(mutex_);
 
-		pause_.store(pause);
+		pause_ = pause;
 
 		for (auto& worker : thread_workers_)
 		{
-			if (worker == nullptr)
-			{
-				continue;
-			}
-
-			worker->pause(pause_.load());
+			worker->pause(pause_);
 		}
 	}
 
 	auto ThreadPool::stop(bool stop_immediately) -> std::expected<void, std::string>
 	{
-		std::scoped_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
-
+		std::scoped_lock lifecycle_lock(lifecycle_mutex_);
 		std::vector<std::shared_ptr<ThreadWorker>> workers;
 		{
-			std::scoped_lock<std::mutex> lock(mutex_);
-
-			if (!working_.load())
+			std::scoped_lock lock(mutex_);
+			if (!working_)
 			{
 				return std::unexpected("not started");
 			}
 
-			job_pool_->lock(true);
-
-			if (stop_immediately)
-			{
-				job_pool_->clear();
-			}
-
 			workers = thread_workers_;
+			working_ = false;
+		}
+		if (stop_immediately)
+		{
+			job_pool_->discard_queued(true);
+		}
+		else
+		{
+			job_pool_->lock(true);
+		}
+
+		// A running job may depend on work queued for another paused worker.
+		for (const auto& worker : workers)
+		{
+			worker->request_stop();
 		}
 
 		std::optional<std::string> stop_error;
 		for (auto& worker : workers)
 		{
-			if (worker == nullptr)
-			{
-				continue;
-			}
-
 			auto result = worker->stop();
 			if (!result && !stop_error.has_value())
 			{
@@ -301,8 +288,6 @@ namespace Thread
 		}
 
 		job_pool_->lock(false);
-
-		working_.store(false);
 
 		if (stop_error.has_value())
 		{
@@ -327,11 +312,6 @@ namespace Thread
 
 		for (auto& worker : workers)
 		{
-			if (worker == nullptr)
-			{
-				continue;
-			}
-
 			worker->notify_one(priority);
 		}
 	}

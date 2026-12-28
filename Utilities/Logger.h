@@ -2,13 +2,15 @@
 
 #include "Log.h"
 
-#include <map>
 #include <deque>
 #include <mutex>
 #include <atomic>
 #include <locale>
 #include <memory>
+#include <optional>
+#include <stop_token>
 #include <thread>
+#include <tuple>
 #include <vector>
 #include <functional>
 #include <condition_variable>
@@ -72,31 +74,30 @@ namespace Utilities
 		auto stop(void) -> void;
 
 	private:
-		auto run(void) -> void;
+		template <typename Entry, typename String>
+		auto enqueue(LogTypes type, const String& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time) -> void;
+		auto run(std::stop_token stop) -> void;
 		auto write_log(const std::vector<std::shared_ptr<Log>>& messages) -> void;
 		auto convert_log(const std::vector<std::shared_ptr<Log>>& messages, bool include_database)
 			-> std::tuple<std::vector<std::string>, std::vector<std::string>, std::vector<std::string>>;
 		auto write_console(const std::vector<std::string>& messages) -> void;
-		auto write_database(const std::vector<std::string>& messages) -> void;
 		auto write_file(const std::string& target_path, const std::vector<std::string>& messages) -> std::deque<std::string>;
 		auto backup_file(const std::string& source_path, const std::string& backup_path) -> void;
 		auto backup_file(const std::deque<std::string>& source_data, const std::string& backup_path) -> void;
-		auto check_life_cycle(const std::string& previous_check_flag = "") -> std::string;
+		auto check_life_cycle(void) -> void;
 
 	private:
-		std::atomic<bool> thread_stop_;
 		std::mutex mutex_;
-		std::unique_ptr<std::thread> thread_;
-		std::condition_variable condition_;
+		std::condition_variable_any condition_;
+		std::optional<std::jthread::id> joining_;
 
 		std::atomic<bool> database_mode_;
 		bool file_backup_mode_;
 		std::atomic<uint16_t> write_interval_;
-		uint16_t max_lines_;
+		std::atomic<size_t> max_lines_;
 
 		std::atomic<LogTypes> file_mode_;
 		std::atomic<LogTypes> console_mode_;
-		std::atomic<LogTypes> log_types_;
 
 		std::locale locale_;
 		std::string log_name_;
@@ -105,7 +106,9 @@ namespace Utilities
 		std::atomic<uint16_t> life_cycle_period_;
 		std::vector<std::shared_ptr<Log>> messages_;
 
-		std::function<bool(const std::string&, const std::vector<std::string>&)> notification_;
+		using DatabaseNotification = std::function<bool(const std::string&, const std::vector<std::string>&)>;
+		std::shared_ptr<DatabaseNotification> notification_;
+		std::jthread thread_;
 
 #pragma region Handle
 	public:

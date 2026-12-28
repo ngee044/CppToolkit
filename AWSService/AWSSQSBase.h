@@ -21,7 +21,8 @@
 #include <functional>
 #include <future>
 #include <memory>
-#include <optional>
+#include <mutex>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,7 +36,7 @@ namespace AWSService
 		AWSSQSBase(const Aws::Client::ClientConfiguration& config = {});
 		AWSSQSBase(const std::string& access_key_id, const std::string& secret_key, const std::string& target_region = Aws::Region::US_EAST_1);
 		AWSSQSBase(const std::string& access_key_id, const std::string& secret_key, const Aws::Client::ClientConfiguration& config);
-		~AWSSQSBase();
+		virtual ~AWSSQSBase();
 
 		auto start() -> std::expected<void, std::string>;
 		auto wait_stop() -> std::expected<void, std::string>;
@@ -75,8 +76,13 @@ namespace AWSService
 		std::unique_ptr<Thread::ThreadPool> thread_pool_;
 		std::string sqs_url_;
 
+		std::mutex lifecycle_mutex_;
+		mutable std::mutex state_mutex_;
+		bool stopping_ = false;
+		std::expected<void, std::string> consume_result_;
+		std::stop_source poll_stop_{ std::nostopstate };
 		std::promise<void> stop_promise_;
-		std::optional<std::future<void>> stop_future_;
+		std::shared_future<void> stop_future_;
 
 		std::function<std::expected<void, std::string>(const std::string&)> handler_;
 

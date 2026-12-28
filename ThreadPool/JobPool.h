@@ -2,14 +2,13 @@
 
 #include "JobPriorities.h"
 
-#include <map>
+#include <cstdint>
 #include <deque>
-#include <atomic>
 #include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,11 +41,14 @@ namespace Thread
 		auto lock(void) -> const bool;
 
 	private:
+		friend class ThreadPool;
+		auto discard_queued(bool lock_new_jobs) -> void;
+
+	private:
 		std::mutex mutex_;
 		std::string job_pool_title_;
-		std::atomic_bool lock_condition_;
+		bool lock_condition_;
 		std::function<void(JobPriorities)> notify_callback_;
-		std::map<std::string, JobPriorities> backup_extensions_;
 		std::map<JobPriorities, std::deque<std::shared_ptr<Job>>> job_queues_;
 	};
 } // namespace Thread

@@ -5,31 +5,61 @@
 
 #include <tuple>
 #include <chrono>
-#include <fcntl.h>
+#include <charconv>
 #include <iostream>
 #include <filesystem>
-#include <codecvt>
+#include <string_view>
+#include <stdexcept>
 #include <fstream>
 #include <format>
+#include <utility>
 
 namespace Utilities
 {
+	namespace
+	{
+		auto valid_log_date(std::string_view date) -> bool
+		{
+			if (date.size() != 10 || date[4] != '-' || date[7] != '-')
+			{
+				return false;
+			}
+			const auto parse = [](std::string_view text, unsigned& value)
+			{
+				const auto end = text.data() + text.size();
+				const auto [next, error] = std::from_chars(text.data(), end, value);
+				return error == std::errc{} && next == end;
+			};
+
+			unsigned year{}, month{}, day{};
+			if (!parse(date.substr(0, 4), year) || !parse(date.substr(5, 2), month) || !parse(date.substr(8), day))
+			{
+				return false;
+			}
+			return (std::chrono::year(static_cast<int>(year)) / month / day).ok();
+		}
+	}
+
 	Logger::Logger(void)
-		: log_name_("log")
-		, max_file_size_(2097152)
-		, life_cycle_period_(7)
-		, thread_(nullptr)
-		, file_mode_(LogTypes::Information)
-		, console_mode_(LogTypes::Error)
-		, database_mode_(false)
+		: database_mode_(false)
+		, file_backup_mode_(false)
 		, write_interval_(0)
 		, max_lines_(10000)
-		, file_backup_mode_(false)
+		, file_mode_(LogTypes::Information)
+		, console_mode_(LogTypes::Error)
+		, log_name_("log")
+		, max_file_size_(2097152)
+		, life_cycle_period_(7)
 	{
-		locale_mode(std::locale(""));
+		try
+		{
+			locale_mode(std::locale(""));
+		}
+		catch (const std::runtime_error&)
+		{
+			locale_mode(std::locale::classic());
+		}
 		log_root_ = std::format("{}/", std::filesystem::current_path().string());
-
-		log_types_ = std::max(file_mode_.load(), console_mode_.load());
 	}
 
 	Logger::~Logger(void) { stop(); }
@@ -67,21 +97,11 @@ namespace Utilities
 
 	std::string Logger::log_root(void) const { return log_root_; }
 
-	void Logger::file_mode(const LogTypes& mode)
-	{
-		file_mode_ = mode;
-
-		log_types_ = std::max(file_mode_.load(), console_mode_.load());
-	}
+	void Logger::file_mode(const LogTypes& mode) { file_mode_ = mode; }
 
 	LogTypes Logger::file_mode(void) const { return file_mode_.load(); }
 
-	void Logger::console_mode(const LogTypes& mode)
-	{
-		console_mode_ = mode;
-
-		log_types_ = std::max(file_mode_.load(), console_mode_.load());
-	}
+	void Logger::console_mode(const LogTypes& mode) { console_mode_ = mode; }
 
 	LogTypes Logger::console_mode(void) const { return console_mode_.load(); }
 
@@ -89,186 +109,171 @@ namespace Utilities
 
 	bool Logger::database_mode(void) const { return database_mode_.load(); }
 
-	void Logger::write_interval(uint16_t milli_seconds) { write_interval_ = milli_seconds; }
+	auto Logger::write_interval(uint16_t milli_seconds) -> void
+	{
+		std::scoped_lock lock(mutex_);
+		write_interval_ = milli_seconds;
+		condition_.notify_one();
+	}
 
 	uint16_t Logger::write_interval(void) const { return write_interval_.load(); }
 
 	void Logger::set_notification_for_database(const std::function<bool(const std::string&, const std::vector<std::string>&)>& notification)
 	{
-		notification_ = notification;
+		auto replacement = notification ? std::make_shared<DatabaseNotification>(notification) : nullptr;
+		std::scoped_lock lock(mutex_);
+		notification_.swap(replacement);
 	}
 
 	void Logger::start(const std::string& name)
 	{
 		stop();
 
+		std::scoped_lock lock(mutex_);
+		if (joining_ || thread_.joinable())
+		{
+			return;
+		}
+
 		log_name_ = name;
-
-		thread_stop_.store(false);
-
-		thread_ = std::make_unique<std::thread>(&Logger::run, this);
+		thread_ = std::jthread([this](std::stop_token stop) { run(stop); });
 	}
 
 	std::chrono::time_point<std::chrono::high_resolution_clock> Logger::chrono_start(void) const { return std::chrono::high_resolution_clock::now(); }
 
-	void Logger::write(const LogTypes& type, const std::string& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+	template <typename Entry, typename String>
+	auto Logger::enqueue(LogTypes type, const String& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time) -> void
 	{
-		std::scoped_lock<std::mutex> guard(mutex_);
-
-		if (thread_stop_.load())
+		std::scoped_lock lock(mutex_);
+		if (joining_ || !thread_.joinable() || thread_.get_stop_token().stop_requested()
+			|| (type > file_mode_.load() && type > console_mode_.load() && !(database_mode_.load() && notification_)))
 		{
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(type, message, time)));
-
-		if (type > log_types_)
-		{
-			return;
-		}
-
+		messages_.push_back(std::make_shared<Entry>(type, message, time));
 		if (write_interval_ == 0)
 		{
 			condition_.notify_one();
 		}
 	}
 
-	void Logger::write(const LogTypes& type, const std::wstring& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+	auto Logger::write(const LogTypes& type, const std::string& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time) -> void
 	{
-		std::scoped_lock<std::mutex> guard(mutex_);
-
-		if (thread_stop_.load())
-		{
-			return;
-		}
-
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<WStringLog>(type, message, time)));
-
-		if (type > log_types_)
-		{
-			return;
-		}
-
-		if (write_interval_ == 0)
-		{
-			condition_.notify_one();
-		}
+		enqueue<StringLog>(type, message, time);
 	}
 
-	void Logger::write(const LogTypes& type, const std::u16string& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+	auto Logger::write(const LogTypes& type, const std::wstring& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time) -> void
 	{
-		std::scoped_lock<std::mutex> guard(mutex_);
-
-		if (thread_stop_.load())
-		{
-			return;
-		}
-
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U16StringLog>(type, message, time)));
-
-		if (type > log_types_)
-		{
-			return;
-		}
-
-		if (write_interval_ == 0)
-		{
-			condition_.notify_one();
-		}
+		enqueue<WStringLog>(type, message, time);
 	}
 
-	void Logger::write(const LogTypes& type, const std::u32string& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+	auto Logger::write(const LogTypes& type, const std::u16string& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+		-> void
 	{
-		std::scoped_lock<std::mutex> guard(mutex_);
-
-		if (thread_stop_.load())
-		{
-			return;
-		}
-
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U32StringLog>(type, message, time)));
-
-		if (type > log_types_)
-		{
-			return;
-		}
-
-		if (write_interval_ == 0)
-		{
-			condition_.notify_one();
-		}
+		enqueue<U16StringLog>(type, message, time);
 	}
 
-	void Logger::stop(void)
+	auto Logger::write(const LogTypes& type, const std::u32string& message, const std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>>& time)
+		-> void
 	{
-		if (thread_ == nullptr)
+		enqueue<U32StringLog>(type, message, time);
+	}
+
+	auto Logger::stop(void) -> void
+	{
+		std::unique_lock lock(mutex_);
+		const auto caller = std::this_thread::get_id();
+		if (joining_)
+		{
+			// The database callback can request stop while another caller is joining it.
+			if (*joining_ != caller)
+			{
+				condition_.wait(lock, [this] { return !joining_; });
+			}
+			return;
+		}
+		if (!thread_.joinable())
 		{
 			return;
 		}
 
-		thread_stop_.store(true);
-		condition_.notify_one();
-
-		if (thread_->joinable())
+		thread_.request_stop();
+		if (thread_.get_id() == caller)
 		{
-			thread_->join();
+			return;
 		}
-		thread_.reset();
 
-		thread_stop_.store(false);
+		joining_ = thread_.get_id();
+		lock.unlock();
+		thread_.join();
+		lock.lock();
+		joining_.reset();
+		condition_.notify_all();
 	}
 
-	void Logger::run(void)
+	auto Logger::run(std::stop_token stop) -> void
 	{
 		check_life_cycle();
-
-		write_log({ std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(LogTypes::None, "[START]")) });
+		write_log({ std::make_shared<StringLog>(LogTypes::None, "[START]") });
 		while (true)
 		{
-			std::unique_lock<std::mutex> unique(mutex_);
-
-			if (write_interval_.load() == 0)
+			std::unique_lock lock(mutex_);
+			const auto interval = write_interval_.load();
+			const auto ready = [this, interval] { return !messages_.empty() || write_interval_.load() != interval; };
+			if (interval == 0)
 			{
-				condition_.wait(unique, [this]() { return thread_stop_.load() || !messages_.empty(); });
+				condition_.wait(lock, stop, ready);
 			}
 			else
 			{
-				condition_.wait_for(unique, std::chrono::milliseconds(write_interval_.load()), [this]() { return thread_stop_.load() || !messages_.empty(); });
+				condition_.wait_for(lock, stop, std::chrono::milliseconds(interval), ready);
 			}
 
-			const bool stop_requested = thread_stop_.load();
-
+			const bool stopping = stop.stop_requested();
 			std::vector<std::shared_ptr<Log>> messages;
 			messages.swap(messages_);
-			unique.unlock();
+			lock.unlock();
 
-			if (messages.empty())
+			if (!messages.empty())
 			{
-				if (stop_requested)
-				{
-					break;
-				}
-
-				continue;
+				write_log(messages);
 			}
-
-			write_log(messages);
+			if (stopping)
+			{
+				break;
+			}
 		}
-		write_log({ std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(LogTypes::None, "[STOP]")) });
-
+		write_log({ std::make_shared<StringLog>(LogTypes::None, "[STOP]") });
 		check_life_cycle();
 	}
 
 	auto Logger::write_log(const std::vector<std::shared_ptr<Log>>& messages) -> void
 	{
 		const auto now = std::chrono::system_clock::now();
-		std::string file_name = std::format("{}{}_{:%Y-%m-%d}", log_root_, log_name_, now);
+		const auto file_name = (std::filesystem::path(log_root_) / std::format("{}_{:%Y-%m-%d}", log_name_, now)).string();
 
-		const bool include_database = database_mode_.load() && notification_ != nullptr;
-		const auto [console_messages, file_messages, database_messages] = convert_log(messages, include_database);
+		decltype(notification_) notify;
+		if (database_mode_.load())
+		{
+			std::scoped_lock lock(mutex_);
+			notify = notification_;
+		}
+		const auto [console_messages, file_messages, database_messages] = convert_log(messages, notify != nullptr);
 
 		write_console(console_messages);
-		write_database(database_messages);
+		if (notify && !database_messages.empty())
+		{
+			try
+			{
+				(*notify)(log_name_, database_messages);
+			}
+			catch (...)
+			{
+				// Reporting through this logger would invoke the failing callback again.
+				std::cerr << "Logger database notification failed.\n";
+			}
+		}
 		auto removed_lines = write_file(std::format("{}.log", file_name), file_messages);
 
 		if (!file_backup_mode_)
@@ -286,7 +291,7 @@ namespace Utilities
 	}
 
 	std::tuple<std::vector<std::string>, std::vector<std::string>, std::vector<std::string>> Logger::convert_log(const std::vector<std::shared_ptr<Log>>& messages,
-																													 bool include_database)
+																												 bool include_database)
 	{
 		std::string temp_string;
 		std::vector<std::string> database_messages;
@@ -314,7 +319,7 @@ namespace Utilities
 			}
 		}
 
-		return { console_messages, file_messages, database_messages };
+		return { std::move(console_messages), std::move(file_messages), std::move(database_messages) };
 	}
 
 	void Logger::write_console(const std::vector<std::string>& messages)
@@ -339,26 +344,6 @@ namespace Utilities
 		std::cout.flush();
 	}
 
-	void Logger::write_database(const std::vector<std::string>& messages)
-	{
-		if (!database_mode_)
-		{
-			return;
-		}
-
-		if (notification_ == nullptr)
-		{
-			return;
-		}
-
-		if (messages.empty())
-		{
-			return;
-		}
-
-		notification_(log_name_, messages);
-	}
-
 	std::deque<std::string> Logger::write_file(const std::string& target_path, const std::vector<std::string>& messages)
 	{
 		std::deque<std::string> removed_lines;
@@ -373,7 +358,8 @@ namespace Utilities
 			return removed_lines;
 		}
 
-		if (max_lines_ == 0)
+		const auto line_limit = max_lines_.load();
+		if (line_limit == 0)
 		{
 			File file;
 			auto open_result = file.open(target_path, std::ios::out | std::ios::app, locale_);
@@ -391,20 +377,23 @@ namespace Utilities
 		auto open_result = file.open(target_path, std::ios::in, locale_);
 		if (open_result)
 		{
-			const auto file_lines = file.read_lines();
+			auto file_lines = file.read_lines();
 			file.close();
-
-			if (file_lines)
+			if (!file_lines)
 			{
-				read_lines = file_lines.value();
+				return removed_lines;
 			}
+			read_lines = std::move(*file_lines);
 		}
 
 		for (const auto& message : messages)
 		{
-			if (read_lines.size() >= max_lines_)
+			while (read_lines.size() >= line_limit)
 			{
-				removed_lines.push_back(read_lines.front());
+				if (file_backup_mode_)
+				{
+					removed_lines.push_back(std::move(read_lines.front()));
+				}
 				read_lines.pop_front();
 			}
 			read_lines.push_back(message);
@@ -469,47 +458,38 @@ namespace Utilities
 		backup.close();
 	}
 
-	std::string Logger::check_life_cycle(const std::string& previous_check_flag)
+	auto Logger::check_life_cycle(void) -> void
 	{
-		const auto now = std::chrono::system_clock::now();
-		std::string current = std::format("{:%Y-%m-%d}", now);
-		if (current == previous_check_flag)
+		if (file_mode_ == LogTypes::None || log_name_.empty())
 		{
-			return previous_check_flag;
+			return;
 		}
 
-		std::filesystem::path targetDir(log_root_);
-		if (std::filesystem::exists(log_root_) != true)
+		const auto prefix = log_name_ + "_";
+		const auto now = std::filesystem::file_time_type::clock::now();
+		std::error_code error;
+		std::filesystem::directory_iterator iterator(log_root_, error), end;
+		for (; !error && iterator != end; iterator.increment(error))
 		{
-			return previous_check_flag;
-		}
-
-		std::string extension;
-		std::chrono::system_clock::time_point file_time;
-		std::filesystem::directory_iterator iterator(targetDir), endItr;
-
-		for (; iterator != endItr; ++iterator)
-		{
-			if (std::filesystem::is_regular_file(iterator->path()) != true)
+			const auto& path = iterator->path();
+			const auto stem = path.stem().string();
+			if (path.extension() != ".log" || !stem.starts_with(prefix) || !valid_log_date(std::string_view(stem).substr(prefix.size())))
 			{
 				continue;
 			}
 
-			if (iterator->path().extension().string().compare(".log") != 0)
+			std::error_code file_error;
+			if (!iterator->is_regular_file(file_error) || iterator->is_symlink(file_error) || file_error)
 			{
 				continue;
 			}
 
-			auto hours = std::chrono::duration_cast<std::chrono::hours>(std::chrono::system_clock::now().time_since_epoch()
-																		- std::filesystem::last_write_time(iterator->path().string()).time_since_epoch());
-
-			if ((hours.count() / 24) > life_cycle_period_.load())
+			const auto modified = iterator->last_write_time(file_error);
+			if (!file_error && std::chrono::duration_cast<std::chrono::days>(now - modified).count() > life_cycle_period_.load())
 			{
-				std::filesystem::remove(iterator->path());
+				std::filesystem::remove(path, file_error);
 			}
 		}
-
-		return std::format("{:%Y-%m-%d}", std::chrono::system_clock::now());
 	}
 
 #pragma region Handle

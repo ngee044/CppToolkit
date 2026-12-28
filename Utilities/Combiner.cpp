@@ -32,21 +32,20 @@ namespace Utilities
 		size_t temp;
 		const int32_t size = sizeof(size_t);
 
-		if (source.size() < index + size)
+		if (index > source.size() || source.size() - index < size)
 		{
 			return std::vector<uint8_t>();
 		}
 
 		memcpy(&temp, source.data() + index, size);
-		index += size;
-
-		if (temp == 0 || source.size() < index + temp)
+		if (temp > source.size() - index - size)
 		{
 			return std::vector<uint8_t>();
 		}
 
-		std::vector<uint8_t> result;
-		result.insert(result.end(), source.begin() + index, source.begin() + index + temp);
+		// An empty but valid field advances the cursor. A truncated one does not.
+		index += size;
+		std::vector<uint8_t> result(source.begin() + index, source.begin() + index + temp);
 		std::reverse(result.begin(), result.end());
 		index += temp;
 

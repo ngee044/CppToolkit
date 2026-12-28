@@ -53,13 +53,13 @@ namespace Network
 
 		auto received_connection_callback(const std::function<std::expected<void, std::string>(const std::vector<uint8_t>&)>& callback) -> void;
 		auto received_binary_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>&
-				callback) -> void;
-		auto received_message_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)>& callback) -> void;
+			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>& callback)
+			-> void;
+		auto received_message_callback(const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)>& callback)
+			-> void;
 		auto received_file_callback(
-			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>&
-				callback) -> void;
+			const std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>& callback)
+			-> void;
 		auto received_files_callback(
 			const std::function<std::expected<void, std::string>(
 				const std::string&, const std::string&, const std::vector<std::string>&, const std::vector<std::pair<std::string, std::string>>&)>& callback) -> void;
@@ -78,7 +78,6 @@ namespace Network
 
 		auto response_connection(bool condition) -> std::expected<void, std::string>;
 		auto start_heartbeat(void) -> void;
-		auto stop_heartbeat(void) -> void;
 
 	private:
 		SessionId session_id_;
@@ -102,13 +101,11 @@ namespace Network
 		// steady_clock time of last pong, stored as nanoseconds since the clock epoch
 		// so it can be read/written atomically across the io_context and worker threads
 		std::atomic<int64_t> last_pong_at_{ 0 };
-		uint32_t missed_heartbeats_ = 0;
 		uint32_t max_missed_heartbeats_ = 3; // expire after N missed intervals
 
 		std::function<std::expected<void, std::string>(const std::vector<uint8_t>&)> received_connection_callback_;
 		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&)> received_message_callback_;
-		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>
-			received_file_callback_;
+		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)> received_file_callback_;
 		std::function<std::expected<void, std::string>(const std::string&, const std::string&, const std::string&, const std::vector<uint8_t>&)>
 			received_binary_callback_;
 		std::function<std::expected<void, std::string>(

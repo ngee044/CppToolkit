@@ -3,7 +3,6 @@
     "dependencies": [
       "lz4",
       "cryptopp",
-      "gtest",
       "libpq",
       "efsw",
       {
@@ -13,13 +12,6 @@
           "tls"
         ]
       },
-      "boost-algorithm",
-      "boost-dll",
-      "boost-asio",
-      "boost-json",
-      "boost-system",
-      "boost-filesystem",
-      "boost-process",
       "curl",
       {
         "name": "librabbitmq",

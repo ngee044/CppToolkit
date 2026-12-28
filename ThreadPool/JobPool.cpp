@@ -1,11 +1,13 @@
 #include "JobPool.h"
 
-#include "Converter.h"
 #include "File.h"
 #include "Job.h"
 #include "Logger.h"
 
+#include <algorithm>
+#include <array>
 #include <expected>
+#include <string_view>
 #include <format>
 
 #include <filesystem>
@@ -14,108 +16,98 @@ using namespace Utilities;
 
 namespace Thread
 {
-	// Backpressure thresholds per priority (tunable)
-	static constexpr size_t MAX_QUEUE_LOW = 4096;
-	// static constexpr size_t MAX_QUEUE_NORMAL = 8192; // reserved for future use
-
-	JobPool::JobPool(const std::string& title) : job_pool_title_(title), lock_condition_(false)
+	namespace
 	{
-		backup_extensions_.insert({ ".top", JobPriorities::Top });
-		backup_extensions_.insert({ ".high", JobPriorities::High });
-		backup_extensions_.insert({ ".normal", JobPriorities::Normal });
-		backup_extensions_.insert({ ".low", JobPriorities::Low });
+		constexpr size_t MAX_QUEUE_LOW = 4096;
+		constexpr std::array<std::string_view, 4> backup_extensions{ ".top", ".high", ".normal", ".low" };
+
+		auto discard_jobs(const std::deque<std::shared_ptr<Job>>& jobs) -> void
+		{
+			for (const auto& job : jobs)
+			{
+				job->job_pool(nullptr);
+				job->destroy();
+			}
+		}
 	}
 
-	JobPool::~JobPool(void)
-	{
-		lock_condition_.store(true);
+	JobPool::JobPool(const std::string& title) : job_pool_title_(title), lock_condition_(false) {}
 
-		clear();
-	}
+	JobPool::~JobPool(void) { discard_queued(true); }
 
 	auto JobPool::get_ptr(void) -> std::shared_ptr<JobPool> { return shared_from_this(); }
 
-	auto JobPool::clear(void) -> void
-	{
-		std::scoped_lock<std::mutex> lock(mutex_);
+	auto JobPool::clear(void) -> void { discard_queued(false); }
 
-		for (auto& [priority, queue] : job_queues_)
+	auto JobPool::discard_queued(bool lock_new_jobs) -> void
+	{
+		// Releasing a callback capture can re-enter the pool.
+		decltype(job_queues_) discarded;
 		{
-			for (auto& target : queue)
+			std::scoped_lock lock(mutex_);
+			if (lock_new_jobs)
 			{
-				target->job_pool(nullptr);
-				target->destroy();
+				lock_condition_ = true;
 			}
+			discarded.swap(job_queues_);
 		}
 
-		job_queues_.clear();
+		for (const auto& [priority, queue] : discarded)
+		{
+			discard_jobs(queue);
+		}
 	}
 
 	auto JobPool::clear(JobPriorities priority) -> void
 	{
-		std::scoped_lock<std::mutex> lock(mutex_);
-
-		auto iterator = job_queues_.find(priority);
-		if (iterator == job_queues_.end())
+		std::unique_lock lock(mutex_);
+		auto discarded = job_queues_.extract(priority);
+		lock.unlock();
+		if (!discarded.empty())
 		{
-			return;
+			discard_jobs(discarded.mapped());
 		}
-
-		for (auto& target : iterator->second)
-		{
-			target->job_pool(nullptr);
-			target->destroy();
-		}
-
-		iterator->second.clear();
-		job_queues_.erase(iterator);
 	}
 
 	auto JobPool::uncompleted_jobs(const std::string& backup_folder) -> std::vector<std::vector<uint8_t>>
 	{
-		if (!std::filesystem::is_directory(backup_folder))
-		{
-			Logger::handle().write(LogTypes::Debug, std::format("cannot get uncompleted jobs by unknown folder path : {}", backup_folder));
-			return {};
-		}
-
 		std::vector<std::vector<uint8_t>> result;
-		std::chrono::system_clock::time_point file_time;
-		std::filesystem::directory_iterator iterator(backup_folder), endItr;
-
-		for (; iterator != endItr; ++iterator)
+		std::error_code error;
+		std::filesystem::directory_iterator entry(backup_folder, error);
+		for (; !error && entry != std::filesystem::directory_iterator{}; entry.increment(error))
 		{
-			if (std::filesystem::is_regular_file(iterator->path()) != true)
-			{
-				continue;
-			}
-
-			auto iter = backup_extensions_.find(iterator->path().extension().string());
-			if (iter == backup_extensions_.end())
+			const auto& path = entry->path();
+			std::error_code file_error;
+			if (!std::ranges::contains(backup_extensions, path.extension().string()) || !std::filesystem::is_regular_file(entry->symlink_status(file_error)))
 			{
 				continue;
 			}
 
 			File source;
-			source.open(iterator->path().string(), std::ios::in | std::ios::binary, std::locale(""));
-			const auto source_data = source.read_bytes();
-			source.close();
-
-			std::error_code ec;
-			std::filesystem::remove(iterator->path().string(), ec);
-			if (ec)
+			if (auto opened = source.open(path.string(), std::ios::in | std::ios::binary, std::locale{}); !opened)
 			{
-				Logger::handle().write(LogTypes::Error, std::format("cannot destroy a file : {} => {}", iterator->path().string(), ec.message()));
+				Logger::handle().write(LogTypes::Error, opened.error());
+				continue;
 			}
-
-			if (!source_data)
+			auto data = source.read_bytes();
+			source.close();
+			if (!data)
 			{
+				Logger::handle().write(LogTypes::Error, data.error());
 				continue;
 			}
 
-			result.push_back(source_data.value());
+			result.push_back(std::move(*data));
+			std::filesystem::remove(path, file_error);
+			if (file_error)
+			{
+				Logger::handle().write(LogTypes::Error, std::format("cannot remove job file {}: {}", path.string(), file_error.message()));
+			}
 		}
-
+		if (error)
+		{
+			Logger::handle().write(LogTypes::Debug, std::format("cannot list job folder {}: {}", backup_folder, error.message()));
+		}
 		return result;
 	}
 
@@ -126,36 +118,21 @@ namespace Thread
 			return std::unexpected("cannot push empty job");
 		}
 
-		if (lock_condition_.load())
+		std::unique_lock lock(mutex_);
+		if (lock_condition_)
 		{
 			return std::unexpected("the system is locked and new tasks cannot be created");
 		}
 
-		std::unique_lock<std::mutex> lock(mutex_);
-
-		JobPriorities priority = job->priority();
-		job->job_pool(get_ptr());
-
-		// Priority-based backpressure: drop low-priority jobs when the queue is full
-		auto iter = job_queues_.find(priority);
-		size_t qsize = (iter != job_queues_.end()) ? iter->second.size() : 0;
-		if (priority == JobPriorities::Low && qsize >= MAX_QUEUE_LOW)
+		const auto priority = job->priority();
+		auto& queue = job_queues_[priority];
+		if (priority == JobPriorities::Low && queue.size() >= MAX_QUEUE_LOW)
 		{
-			lock.unlock();
 			return std::unexpected("backpressure: low-priority queue is full");
 		}
 
-		if (iter != job_queues_.end())
-		{
-			iter->second.push_back(job);
-		}
-		else
-		{
-			std::deque<std::shared_ptr<Job>> queue;
-			queue.push_back(job);
-
-			job_queues_.insert({ priority, queue });
-		}
+		job->job_pool(get_ptr());
+		queue.push_back(job);
 
 		Logger::handle().write(LogTypes::Parameter, std::format("contained job : {} [ {} ]", job->title(), priority_string(job->priority())));
 
@@ -210,13 +187,22 @@ namespace Thread
 
 	auto JobPool::notify_callback(const std::function<void(JobPriorities)>& callback) -> void
 	{
-		std::scoped_lock<std::mutex> lock(mutex_);
-		notify_callback_ = callback;
+		auto replacement = callback;
+		std::scoped_lock lock(mutex_);
+		notify_callback_.swap(replacement);
 	}
 
-	auto JobPool::job_pool_title(const std::string& title) -> void { job_pool_title_ = title; }
+	auto JobPool::job_pool_title(const std::string& title) -> void
+	{
+		std::scoped_lock lock(mutex_);
+		job_pool_title_ = title;
+	}
 
-	const std::string JobPool::job_pool_title(void) { return job_pool_title_; }
+	const std::string JobPool::job_pool_title(void)
+	{
+		std::scoped_lock lock(mutex_);
+		return job_pool_title_;
+	}
 
 	auto JobPool::job_count(const std::vector<JobPriorities>& priorities) -> const size_t
 	{
@@ -249,7 +235,15 @@ namespace Thread
 		return count;
 	}
 
-	auto JobPool::lock(bool condition) -> void { lock_condition_.store(condition); }
+	auto JobPool::lock(bool condition) -> void
+	{
+		std::scoped_lock lock(mutex_);
+		lock_condition_ = condition;
+	}
 
-	auto JobPool::lock(void) -> const bool { return lock_condition_.load(); }
+	auto JobPool::lock(void) -> const bool
+	{
+		std::scoped_lock lock(mutex_);
+		return lock_condition_;
+	}
 } // namespace Thread

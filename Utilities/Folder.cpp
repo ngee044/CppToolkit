@@ -11,7 +11,7 @@ namespace Utilities
 {
 	Folder::Folder(void) {}
 
-	Folder::~Folder(void) { }
+	Folder::~Folder(void) {}
 
 	auto Folder::create_folder(const std::string& target_path) -> std::expected<void, std::string>
 	{
@@ -99,7 +99,8 @@ namespace Utilities
 		return result;
 	}
 
-	auto Folder::get_files(const std::string& target_path, bool search_sub_folder, const std::vector<std::string>& extensions) -> std::expected<std::vector<std::string>, std::string>
+	auto Folder::get_files(const std::string& target_path, bool search_sub_folder, const std::vector<std::string>& extensions)
+		-> std::expected<std::vector<std::string>, std::string>
 	{
 		std::vector<std::string> result;
 
@@ -147,13 +148,11 @@ namespace Utilities
 		return result;
 	}
 
-
 	auto Folder::compression(const std::string& target_path,
 							 const std::string& source_path,
 							 bool search_sub_folder,
 							 const std::vector<std::string>& extensions,
-							 uint16_t block_bytes)
-		-> std::expected<void, std::string>
+							 uint16_t block_bytes) -> std::expected<void, std::string>
 	{
 		Folder folder;
 		auto search_files = folder.get_files(source_path, search_sub_folder, extensions);
@@ -216,8 +215,7 @@ namespace Utilities
 		return {};
 	}
 
-	auto Folder::decompression(const std::string& target_path, const std::string& source_path, uint16_t block_bytes)
-		-> std::expected<void, std::string>
+	auto Folder::decompression(const std::string& target_path, const std::string& source_path, uint16_t block_bytes) -> std::expected<void, std::string>
 	{
 		File source;
 		auto open_result = source.open(source_path, std::ios::in | std::ios::binary);
@@ -234,26 +232,57 @@ namespace Utilities
 		}
 		source.close();
 
-		Folder folder;
-		folder.create_folder(target_path);
+		std::error_code error;
+		std::filesystem::create_directories(target_path, error);
+		if (error)
+		{
+			return std::unexpected(error.message());
+		}
 
-		auto& source_data = read_data.value();
+		const auto& source_data = read_data.value();
 
 		size_t index = 0;
-		while (true)
+		while (index < source_data.size())
 		{
 			auto parsed_data = Combiner::divide(source_data, index);
 			if (parsed_data.empty())
 			{
-				break;
+				return std::unexpected("invalid archive entry");
 			}
 
 			size_t sub_index = 0;
-			auto file_path = Converter::to_string(Combiner::divide(parsed_data, sub_index));
+			const auto file_path = Converter::to_string(Combiner::divide(parsed_data, sub_index));
+			const auto data_offset = sub_index;
 			auto file_data = Combiner::divide(parsed_data, sub_index);
+			if (sub_index == data_offset || sub_index != parsed_data.size())
+			{
+				return std::unexpected("invalid archive file data");
+			}
 
+			const std::filesystem::path relative(file_path);
+			if (file_path.find('\0') != std::string::npos || relative.has_root_path() || !relative.has_filename())
+			{
+				return std::unexpected("invalid archive file name");
+			}
 			std::filesystem::path new_path(target_path);
-			new_path.append(file_path);
+			for (const auto& part : relative)
+			{
+				if (part == "." || part == ".." || part.has_root_path())
+				{
+					return std::unexpected("invalid archive path component");
+				}
+				new_path /= part;
+				// File::open creates missing parents. Never follow existing links from the archive path.
+				const auto status = std::filesystem::symlink_status(new_path, error);
+				if (status.type() == std::filesystem::file_type::not_found || std::filesystem::is_directory(status))
+				{
+					continue;
+				}
+				if (!std::filesystem::is_regular_file(status) || std::filesystem::hard_link_count(new_path, error) != 1)
+				{
+					return std::unexpected("invalid archive destination");
+				}
+			}
 
 			File new_file;
 			auto open_result2 = new_file.open(new_path.string(), std::ios::out | std::ios::binary | std::ios::trunc);

@@ -22,14 +22,8 @@ using namespace Utilities;
 
 namespace Network
 {
-	NetworkClient::NetworkClient(const std::string& client_id,
-								 uint16_t high_priority_count,
-								 uint16_t normal_priority_count,
-								 uint16_t low_priority_count)
-		: DataHandler(high_priority_count, normal_priority_count, low_priority_count)
-		, io_context_(nullptr)
-		, promise_status_(nullptr)
-		, file_manager_(std::make_unique<FileManager>())
+	NetworkClient::NetworkClient(const std::string& client_id, uint16_t high_priority_count, uint16_t normal_priority_count, uint16_t low_priority_count)
+		: DataHandler(high_priority_count, normal_priority_count, low_priority_count), file_manager_(std::make_unique<FileManager>())
 	{
 		id(client_id);
 		message_handlers_.insert({ DataModes::Connection, std::bind(&NetworkClient::received_connection, this, std::placeholders::_1) });
@@ -41,7 +35,6 @@ namespace Network
 
 	NetworkClient::~NetworkClient(void)
 	{
-		destroy_socket();
 		destroy_io_context();
 
 		Logger::handle().write(LogTypes::Sequence, std::format("destroyed NetworkClient on {}", id()));
@@ -51,14 +44,25 @@ namespace Network
 
 	auto NetworkClient::start(const std::string& ip, uint16_t port, size_t socket_buffer_size) -> bool
 	{
-		destroy_socket();
+		std::scoped_lock start_lock(start_mutex_);
+		{
+			std::scoped_lock lock(mutex_);
+			if (waiting_for_stop_ || (tearing_down_ && io_context_))
+			{
+				return false;
+			}
+			tearing_down_ = true;
+		}
 		destroy_io_context();
-
 		condition(ConnectConditions::None);
 
 		buffer_size(socket_buffer_size);
-		create_io_context();
-
+		if (auto created = create_io_context(); !created)
+		{
+			Logger::handle().write(LogTypes::Error, created.error());
+			destroy_io_context();
+			return false;
+		}
 		if (!create_socket(ip, port))
 		{
 			destroy_io_context();
@@ -67,77 +71,81 @@ namespace Network
 
 		condition(ConnectConditions::Waiting);
 
-		set_self_guard(shared_from_this());
+		// The client joins its own I/O worker before releasing the context.
+		set_self_guard(io_context_);
 		read_start_code();
 
 		request_connection();
+		if (condition() == ConnectConditions::Expired)
+		{
+			destroy_io_context();
+			return false;
+		}
 
 		auto pool = thread_pool();
-		if (pool)
+		if (!pool)
 		{
-			pool->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm }));
-			pool->push(std::make_shared<Job>(JobPriorities::LongTerm, std::bind(&NetworkClient::run, this), "main_job_for_client", false));
+			destroy_io_context();
+			return false;
 		}
 		file_manager_->thread_pool(pool);
+		if (auto added = pool->add_worker(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::LongTerm })); !added)
+		{
+			Logger::handle().write(LogTypes::Error, added.error());
+			destroy_io_context();
+			return false;
+		}
+		if (!pool->push(std::make_shared<Job>(JobPriorities::LongTerm, [this] { return run(); }, "run", false)))
+		{
+			destroy_io_context();
+			return false;
+		}
 
 		return true;
 	}
 
 	auto NetworkClient::wait_stop(uint32_t seconds) -> void
 	{
-		if (io_context_ == nullptr)
+		// A failed start must finish cleaning up before a waiter can register.
+		std::unique_lock start_lock(start_mutex_);
+		std::unique_lock lock(mutex_);
+		start_lock.unlock();
+		if (!io_context_ || waiting_for_stop_ || tearing_down_)
 		{
 			return;
 		}
-
-		promise_status_ = std::make_unique<std::promise<bool>>();
-		future_status_ = promise_status_->get_future();
-
-		Logger::handle().write(LogTypes::Sequence, "attempt to call wait_stop on NetworkClient");
-
+		waiting_for_stop_ = true;
 		if (seconds == 0)
 		{
-			future_status_.wait();
+			stop_condition_.wait(lock, [this] { return tearing_down_; });
 		}
 		else
 		{
-			future_status_.wait_for(std::chrono::seconds(seconds));
+			stop_condition_.wait_for(lock, std::chrono::seconds(seconds), [this] { return tearing_down_; });
 		}
-
-		file_manager_->thread_pool(nullptr);
-
-		destroy_socket();
+		tearing_down_ = true;
+		waiting_for_stop_ = false;
+		lock.unlock();
+		condition(ConnectConditions::Expired, true);
 		destroy_io_context();
 	}
 
 	auto NetworkClient::stop(void) -> void
 	{
-		if (io_context_ == nullptr)
 		{
-			return;
+			std::scoped_lock lock(start_mutex_, mutex_);
+			if (!io_context_ || tearing_down_)
+			{
+				return;
+			}
+			tearing_down_ = true;
+			if (waiting_for_stop_)
+			{
+				stop_condition_.notify_one();
+				return;
+			}
 		}
-
-		Logger::handle().write(LogTypes::Sequence, "attempt to call stop on NetworkClient");
-
 		condition(ConnectConditions::Expired, true);
-
-		if (promise_status_ != nullptr)
-		{
-			try
-			{
-				promise_status_->set_value(true);
-			}
-			catch (const std::future_error&)
-			{
-			}
-			promise_status_.reset();
-
-			return;
-		}
-
-		file_manager_->thread_pool(nullptr);
-
-		destroy_socket();
 		destroy_io_context();
 	}
 
@@ -148,8 +156,7 @@ namespace Network
 		received_connection_callback_ = callback;
 	}
 
-	auto NetworkClient::received_binary_callback(
-		const std::function<std::expected<void, std::string>(const std::string&, const std::vector<uint8_t>&)>& callback) -> void
+	auto NetworkClient::received_binary_callback(const std::function<std::expected<void, std::string>(const std::string&, const std::vector<uint8_t>&)>& callback) -> void
 	{
 		received_binary_callback_ = callback;
 	}
@@ -159,27 +166,41 @@ namespace Network
 		received_message_callback_ = callback;
 	}
 
-	auto NetworkClient::received_file_callback(
-		const std::function<std::expected<void, std::string>(const std::string&, const std::vector<uint8_t>&)>& callback) -> void
+	auto NetworkClient::received_file_callback(const std::function<std::expected<void, std::string>(const std::string&, const std::vector<uint8_t>&)>& callback) -> void
 	{
 		received_file_callback_ = callback;
 	}
 
 	auto NetworkClient::received_files_callback(
-		const std::function<std::expected<void, std::string>(const std::vector<std::string>&, const std::vector<std::pair<std::string, std::string>>&)>&
-			callback) -> void
+		const std::function<std::expected<void, std::string>(const std::vector<std::string>&, const std::vector<std::pair<std::string, std::string>>&)>& callback) -> void
 	{
 		received_files_callback_ = callback;
 	}
 
 	auto NetworkClient::disconnected(bool by_itself) -> void
 	{
+#ifdef USE_ENCRYPT_MODULE
 		key("");
 		iv("");
+#endif
 
 		if (received_connection_callback_)
 		{
-			received_connection_callback_(false, by_itself);
+			try
+			{
+				if (auto result = received_connection_callback_(false, by_itself); !result)
+				{
+					Logger::handle().write(LogTypes::Error, result.error());
+				}
+			}
+			catch (const std::exception& error)
+			{
+				Logger::handle().write(LogTypes::Exception, std::format("disconnect callback failed: {}", error.what()));
+			}
+			catch (...)
+			{
+				Logger::handle().write(LogTypes::Exception, "disconnect callback failed");
+			}
 		}
 	}
 
@@ -203,16 +224,21 @@ namespace Network
 	{
 		boost::json::object message{ { "id", id() }, { "sub_id", sub_id() }, { "registered_key", registered_key_ }, { "condition", true } };
 
-		send(DataModes::Connection, Converter::to_array(boost::json::serialize(message)));
+		if (auto result = send(DataModes::Connection, Converter::to_array(boost::json::serialize(message))); !result)
+		{
+			Logger::handle().write(LogTypes::Error, result.error());
+			condition(ConnectConditions::Expired);
+		}
 	}
 
-	auto NetworkClient::create_io_context(void) -> void
+	auto NetworkClient::create_io_context(void) -> std::expected<void, std::string>
 	{
-		destroy_io_context();
-
-		io_context_ = std::make_shared<boost::asio::io_context>();
-
-		create_thread_pool(std::format("ThreadPool on NetworkClient on {}", id()));
+		{
+			std::scoped_lock lock(mutex_);
+			tearing_down_ = false;
+			io_context_ = std::make_shared<boost::asio::io_context>();
+		}
+		return create_thread_pool(std::format("ThreadPool on NetworkClient on {}", id()));
 	}
 
 	auto NetworkClient::destroy_io_context(void) -> void
@@ -231,8 +257,10 @@ namespace Network
 			io_context_->stop();
 		}
 
+		destroy_socket();
 		destroy_thread_pool();
-
+		file_manager_->thread_pool(nullptr);
+		std::scoped_lock lock(mutex_);
 		io_context_.reset();
 	}
 
@@ -242,8 +270,8 @@ namespace Network
 
 		auto current_socket = std::make_shared<boost::asio::ip::tcp::socket>(*io_context_);
 
-    try
-    {
+		try
+		{
 			current_socket->open(boost::asio::ip::tcp::v4());
 			current_socket->bind(boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), 0));
 
@@ -264,45 +292,35 @@ namespace Network
 
 			current_socket->set_option(boost::asio::ip::tcp::no_delay(true));
 			current_socket->set_option(boost::asio::socket_base::keep_alive(true));
-			current_socket->set_option(boost::asio::socket_base::receive_buffer_size(buffer_size()));
-			current_socket->set_option(boost::asio::socket_base::send_buffer_size(buffer_size()));
 		}
-    catch (const std::overflow_error& message)
-    {
-        destroy_socket();
-        Logger::handle().write(LogTypes::Exception,
-                               std::format("cannot create socket on NetworkClient on {} => {}:{} {}",
-                                           id(), ip, port, message.what()));
+		catch (const std::overflow_error& message)
+		{
+			destroy_socket();
+			Logger::handle().write(LogTypes::Exception, std::format("cannot create socket on NetworkClient on {} => {}:{} {}", id(), ip, port, message.what()));
 
-        return false;
-    }
-    catch (const std::runtime_error& message)
-    {
-        destroy_socket();
-        Logger::handle().write(LogTypes::Exception,
-                               std::format("cannot create socket on NetworkClient on {} => {}:{} {}",
-                                           id(), ip, port, message.what()));
+			return false;
+		}
+		catch (const std::runtime_error& message)
+		{
+			destroy_socket();
+			Logger::handle().write(LogTypes::Exception, std::format("cannot create socket on NetworkClient on {} => {}:{} {}", id(), ip, port, message.what()));
 
-        return false;
-    }
-    catch (const std::exception& message)
-    {
-        destroy_socket();
-        Logger::handle().write(LogTypes::Exception,
-                               std::format("cannot create socket on NetworkClient on {} => {}:{} {}",
-                                           id(), ip, port, message.what()));
+			return false;
+		}
+		catch (const std::exception& message)
+		{
+			destroy_socket();
+			Logger::handle().write(LogTypes::Exception, std::format("cannot create socket on NetworkClient on {} => {}:{} {}", id(), ip, port, message.what()));
 
-        return false;
-    }
-    catch (...)
-    {
-        destroy_socket();
-        Logger::handle().write(LogTypes::Exception,
-                               std::format("cannot create socket on NetworkClient on {} => {}:{} unexpected error",
-                                           id(), ip, port));
+			return false;
+		}
+		catch (...)
+		{
+			destroy_socket();
+			Logger::handle().write(LogTypes::Exception, std::format("cannot create socket on NetworkClient on {} => {}:{} unexpected error", id(), ip, port));
 
-        return false;
-    }
+			return false;
+		}
 
 		socket(current_socket);
 
@@ -351,66 +369,53 @@ namespace Network
 			return std::unexpected("received empty data for connection");
 		}
 
-    boost::json::object received_message;
-    try
-    {
-        received_message = boost::json::parse(Converter::to_string(data)).as_object();
-    }
-    catch (const std::exception& e)
-    {
-        Logger::handle().write(LogTypes::Error, std::format("invalid connection json on client: {}", e.what()));
-        return std::unexpected("invalid connection json");
-    }
+		boost::json::object received_message;
+		try
+		{
+			received_message = boost::json::parse(Converter::to_string(data)).as_object();
+		}
+		catch (const std::exception& e)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("invalid connection json on client: {}", e.what()));
+			return std::unexpected("invalid connection json");
+		}
 
-    if (!received_message.if_contains("id") || !received_message.at("id").is_string())
-    {
-        return std::unexpected("invalid connection response: missing id");
-    }
-    if (!received_message.if_contains("sub_id") || !received_message.at("sub_id").is_string())
-    {
-        return std::unexpected("invalid connection response: missing sub_id");
-    }
+		if (!received_message.if_contains("id") || !received_message.at("id").is_string())
+		{
+			return std::unexpected("invalid connection response: missing id");
+		}
+		if (!received_message.if_contains("sub_id") || !received_message.at("sub_id").is_string())
+		{
+			return std::unexpected("invalid connection response: missing sub_id");
+		}
 
-    server_id_ = received_message.at("id").as_string();
-    sub_id(received_message.at("sub_id").as_string().c_str());
+		if (!received_message.if_contains("condition") || !received_message.at("condition").is_bool() || !received_message.at("condition").as_bool())
+		{
+			condition(ConnectConditions::Expired);
+			return std::unexpected("connection has expired by server");
+		}
 
 #ifdef USE_ENCRYPT_MODULE
-		if (received_message.at("key").is_string())
+		if (!received_message.if_contains("encrypt_mode") || !received_message.at("encrypt_mode").is_bool() || !received_message.if_contains("key")
+			|| !received_message.at("key").is_string() || !received_message.if_contains("iv") || !received_message.at("iv").is_string())
 		{
-			key(received_message.at("key").as_string().data());
+			condition(ConnectConditions::Expired);
+			return std::unexpected("invalid connection response: missing encryption settings");
 		}
-		if (received_message.at("iv").is_string())
-		{
-			iv(received_message.at("iv").as_string().data());
-		}
-		if (received_message.at("encrypt_mode").is_bool())
-		{
-			encrypt_mode(received_message.at("encrypt_mode").as_bool());
-		}
+		key(received_message.at("key").as_string().c_str());
+		iv(received_message.at("iv").as_string().c_str());
+		encrypt_mode(received_message.at("encrypt_mode").as_bool());
 #endif
-
-    Logger::handle().write(LogTypes::Debug, std::format("received connection message: ({})", server_id_));
-
-    if (!received_message.if_contains("condition") || !received_message.at("condition").is_bool() || !received_message.at("condition").as_bool())
-    {
-        condition(ConnectConditions::Expired);
-
-			key("");
-			iv("");
-
-			if (received_connection_callback_)
+		server_id_ = received_message.at("id").as_string();
+		sub_id(received_message.at("sub_id").as_string().c_str());
+		Logger::handle().write(LogTypes::Debug, std::format("received connection message: ({})", server_id_));
+		{
+			std::scoped_lock lock(mutex_);
+			if (tearing_down_ || !finish_handshake(ConnectConditions::Confirmed))
 			{
-				auto pool = thread_pool();
-				if (pool)
-				{
-					pool->push(std::dynamic_pointer_cast<Job>(std::make_shared<ConnectionJob>(false, true, received_connection_callback_)));
-				}
+				return std::unexpected("the connection has expired");
 			}
-
-        return std::unexpected("connection has expired by server");
-    }
-
-    condition(ConnectConditions::Confirmed);
+		}
 
 		if (received_connection_callback_)
 		{
@@ -468,93 +473,45 @@ namespace Network
 			return std::unexpected("cannot handle empty message.");
 		}
 
-    auto msg = Converter::to_string(data);
-    // Heartbeat handling: reply pong (optional) and swallow regardless of user callback presence
-    if (msg.rfind("heartbeat:ping", 0) == 0)
-    {
-        Logger::handle().write(LogTypes::Debug, std::format("received heartbeat:ping from server [{}:{}]", id(), sub_id()));
-        if (auto_pong_enabled_)
-        {
-            send_message("heartbeat:pong");
-        }
-        return {};
-    }
-    if (msg.rfind("heartbeat:pong", 0) == 0)
-    {
-        Logger::handle().write(LogTypes::Debug, std::format("received heartbeat:pong from server [{}:{}]", id(), sub_id()));
-        return {};
-    }
+		auto msg = Converter::to_string(data);
+		// Heartbeat handling: reply pong (optional) and swallow regardless of user callback presence
+		if (msg.rfind("heartbeat:ping", 0) == 0)
+		{
+			Logger::handle().write(LogTypes::Debug, std::format("received heartbeat:ping from server [{}:{}]", id(), sub_id()));
+			if (auto_pong_enabled_)
+			{
+				send_message("heartbeat:pong");
+			}
+			return {};
+		}
+		if (msg.rfind("heartbeat:pong", 0) == 0)
+		{
+			Logger::handle().write(LogTypes::Debug, std::format("received heartbeat:pong from server [{}:{}]", id(), sub_id()));
+			return {};
+		}
 
-    if (received_message_callback_ == nullptr)
-    {
-        return std::unexpected("there is no callback to handle message data");
-    }
+		if (received_message_callback_ == nullptr)
+		{
+			return std::unexpected("there is no callback to handle message data");
+		}
 
-    return received_message_callback_(msg);
+		return received_message_callback_(msg);
 	}
 
 	auto NetworkClient::received_file(const std::vector<uint8_t>& data) -> std::expected<void, std::string>
 	{
-		if (condition() != ConnectConditions::Confirmed)
-		{
-			condition(ConnectConditions::Expired);
-
-			return std::unexpected("cannot handle file message until receiving confirm message related to connection.");
-		}
-
-		if (data.empty())
-		{
-			return std::unexpected("cannot handle empty file message.");
-		}
-
-		size_t index = 0;
-		auto guid = Converter::to_string(Combiner::divide(data, index));
-		auto file_mode = Combiner::divide(data, index);
-		auto file_index = Combiner::divide(data, index);
-
-    size_t file_count = 0;
-    if (file_index.size() == sizeof(size_t))
-    {
-        memcpy(&file_count, file_index.data(), sizeof(size_t));
-    }
-
-		if ((FileModes)file_mode[0] == FileModes::Start)
-		{
-			Logger::handle().write(LogTypes::Debug, std::format("start receiving files [{}]: {} files", guid, file_count));
-
-			return file_manager_->start(guid, file_count);
-		}
-
-		auto message = Converter::to_string(Combiner::divide(data, index));
-
-		if ((FileModes)file_mode[0] == FileModes::Failure)
-		{
-			Logger::handle().write(LogTypes::Error, std::format("cannot complete file receiving [{}]: index[{}] => {}", guid, file_count, message));
-
-			return file_manager_->failure(guid, message);
-		}
-
-		auto file_data = Combiner::divide(data, index);
-		auto temp_file_path = save_temp_path(file_data);
-		if (temp_file_path == std::nullopt)
-		{
-			Logger::handle().write(LogTypes::Error, std::format("cannot complete file receiving [{}]: index[{}] => {}", guid, file_count, message));
-
-			return file_manager_->failure(guid, message);
-		}
-
-		Logger::handle().write(LogTypes::Debug, std::format("completed file receiving [{}]: index[{}] => {}", guid, file_count, message));
-
-		if (received_file_callback_)
-		{
-			received_file_callback_(message, Converter::to_array(temp_file_path.value()));
-		}
-
-		return file_manager_->success(guid, message, temp_file_path.value());
+		return handle_file(data, *file_manager_,
+						   [this](const std::string& message, const std::vector<uint8_t>& path)
+						   {
+							   if (received_file_callback_)
+							   {
+								   received_file_callback_(message, path);
+							   }
+						   });
 	}
 
-	auto NetworkClient::received_files(const std::vector<std::string>& failures,
-									   const std::vector<std::pair<std::string, std::string>>& successes) -> std::expected<void, std::string>
+	auto NetworkClient::received_files(const std::vector<std::string>& failures, const std::vector<std::pair<std::string, std::string>>& successes)
+		-> std::expected<void, std::string>
 	{
 		if (received_files_callback_ == nullptr)
 		{

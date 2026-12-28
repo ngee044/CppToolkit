@@ -6,24 +6,14 @@
 
 #include <format>
 
-#include <numeric>
+#include <limits>
 #include <filesystem>
 
 namespace Utilities
 {
 	File::File(void) : file_path_(""), openmode_(std::ios_base::openmode()) {}
 
-	File::File(const std::string& path, const std::ios_base::openmode& mode) : File()
-	{
-		auto result = open(path, mode);
-		if (!result)
-		{
-			Logger::handle().write(LogTypes::Error, result.error());
-			return;
-		}
-
-		close();
-	}
+	File::File(const std::string& path, const std::ios_base::openmode& mode) : File(path, mode, std::locale("")) {}
 
 	File::File(const std::string& path, const std::ios_base::openmode& mode, const std::locale& locale) : File()
 	{
@@ -31,35 +21,36 @@ namespace Utilities
 		if (!result)
 		{
 			Logger::handle().write(LogTypes::Error, result.error());
-			return;
 		}
-
-		close();
 	}
 
 	File::~File(void) { close(); }
 
-	auto File::open(const std::string& path, const std::ios_base::openmode& mode) -> std::expected<void, std::string>
-	{
-		return open(path, mode, std::locale(""));
-	}
+	auto File::open(const std::string& path, const std::ios_base::openmode& mode) -> std::expected<void, std::string> { return open(path, mode, std::locale("")); }
 
 	auto File::open(const std::string& path, const std::ios_base::openmode& mode, const std::locale& locale) -> std::expected<void, std::string>
 	{
+		close();
 		file_path_ = path;
 		openmode_ = mode;
 
 		std::filesystem::path target_path(file_path_);
-		if (target_path.parent_path().empty() != true)
+		if ((mode & (std::ios::out | std::ios::app)) && !target_path.parent_path().empty())
 		{
-			std::filesystem::create_directories(target_path.parent_path());
+			std::error_code error;
+			std::filesystem::create_directories(target_path.parent_path(), error);
+			if (error)
+			{
+				return std::unexpected(std::format("cannot create parent directory for {}: {}", file_path_, error.message()));
+			}
 		}
 
 		stream_.open(file_path_, mode);
 
 		if (!stream_.is_open())
 		{
-			if (!std::filesystem::exists(file_path_))
+			std::error_code error;
+			if (!std::filesystem::exists(file_path_, error) && !error)
 			{
 				return std::unexpected(std::format("there is no file : {}", file_path_));
 			}
@@ -74,7 +65,7 @@ namespace Utilities
 
 	auto File::write_bytes(const uint8_t* bytes, size_t size) -> std::expected<void, std::string>
 	{
-		if (openmode_ & std::ios::in)
+		if (!(openmode_ & (std::ios::out | std::ios::app)))
 		{
 			return std::unexpected(std::format("cannot write file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
 		}
@@ -84,134 +75,66 @@ namespace Utilities
 			return std::unexpected(std::format("cannot write file by unopened condition : {}", file_path_));
 		}
 
-		stream_.write((char*)bytes, (uint32_t)size);
-		stream_.flush();
+		if (openmode_ & std::ios::in)
+		{
+			// A preceding read can leave eofbit and failbit set on a bidirectional stream.
+			if (stream_.eof() && !stream_.bad())
+			{
+				stream_.clear();
+			}
+			stream_.seekp(0, std::ios::cur);
+		}
 
+		if (size != 0)
+		{
+			if (bytes == nullptr || size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max()))
+			{
+				return std::unexpected("invalid byte buffer");
+			}
+			stream_.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(size));
+		}
+		stream_.flush();
+		if (!stream_)
+		{
+			return std::unexpected(std::format("cannot write file: {}", file_path_));
+		}
 		return {};
 	}
 
-	auto File::write_bytes(const std::vector<uint8_t>& bytes) -> std::expected<void, std::string>
+	auto File::write_bytes(const std::vector<uint8_t>& bytes) -> std::expected<void, std::string> { return write_bytes(bytes.data(), bytes.size()); }
+
+	auto File::write_bytes(const std::deque<uint8_t>& bytes) -> std::expected<void, std::string> { return write_bytes(std::vector<uint8_t>(bytes.begin(), bytes.end())); }
+
+	namespace
 	{
-		if (openmode_ & std::ios::in)
+		template <typename Lines> auto write_text(File& file, const Lines& lines, bool append_newline) -> std::expected<void, std::string>
 		{
-			return std::unexpected(std::format("cannot write file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
+			std::string text;
+			for (const auto& line : lines)
+			{
+				text += line;
+				if (append_newline)
+				{
+					text += '\n';
+				}
+			}
+			return file.write_bytes(reinterpret_cast<const uint8_t*>(text.data()), text.size());
 		}
-
-		if (!stream_.is_open())
-		{
-			return std::unexpected(std::format("cannot write file by unopened condition : {}", file_path_));
-		}
-
-		stream_.write((char*)bytes.data(), (uint32_t)bytes.size());
-		stream_.flush();
-
-		return {};
-	}
-
-	auto File::write_bytes(const std::deque<uint8_t>& bytes) -> std::expected<void, std::string>
-	{
-		if (openmode_ & std::ios::in)
-		{
-			return std::unexpected(std::format("cannot write file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
-		}
-
-		if (!stream_.is_open())
-		{
-			return std::unexpected(std::format("cannot write file by unopened condition : {}", file_path_));
-		}
-
-		std::vector<uint8_t> buffer(bytes.begin(), bytes.end());
-		stream_.write((char*)buffer.data(), (uint32_t)buffer.size());
-		stream_.flush();
-
-		return {};
 	}
 
 	auto File::write_lines(const std::deque<std::string>& lines, bool append_newline) -> std::expected<void, std::string>
 	{
-		if (openmode_ & std::ios::in)
-		{
-			return std::unexpected(std::format("cannot write file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
-		}
-
-		if (!stream_.is_open())
-		{
-			return std::unexpected(std::format("cannot write file by unopened condition : {}", file_path_));
-		}
-
-		size_t total = 0;
-		for (const auto& line : lines)
-		{
-			total += line.size();
-			if (append_newline)
-			{
-				total += 1;
-			}
-		}
-
-		std::string concatenated_message;
-		concatenated_message.reserve(total);
-		for (const auto& line : lines)
-		{
-			if (append_newline && !concatenated_message.empty())
-			{
-				concatenated_message += '\n';
-			}
-			concatenated_message += line;
-		}
-		stream_ << concatenated_message;
-		if (append_newline)
-		{
-			stream_ << std::endl;
-		}
-
-		return {};
+		return write_text(*this, lines, append_newline);
 	}
 
 	auto File::write_lines(const std::vector<std::string>& lines, bool append_newline) -> std::expected<void, std::string>
 	{
-		if (openmode_ & std::ios::in)
-		{
-			return std::unexpected(std::format("cannot write file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
-		}
-
-		if (!stream_.is_open())
-		{
-			return std::unexpected(std::format("cannot write file by unopened condition : {}", file_path_));
-		}
-
-		size_t total = 0;
-		for (const auto& line : lines)
-		{
-			total += line.size();
-			if (append_newline)
-			{
-				total += 1;
-			}
-		}
-
-		std::string concatenated_message;
-		concatenated_message.reserve(total);
-		for (const auto& line : lines)
-		{
-			if (append_newline && !concatenated_message.empty())
-			{
-				concatenated_message += '\n';
-			}
-			concatenated_message += line;
-		}
-		stream_ << concatenated_message;
-		if (append_newline)
-		{
-			stream_ << std::endl;
-		}
-
-		return {};
+		return write_text(*this, lines, append_newline);
 	}
 
 	auto File::read_bytes(void) -> std::expected<std::vector<uint8_t>, std::string>
 	{
-		if (openmode_ & std::ios::out)
+		if (!(openmode_ & std::ios::in))
 		{
 			return std::unexpected(std::format("cannot read file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
 		}
@@ -221,14 +144,19 @@ namespace Utilities
 			return std::unexpected(std::format("cannot read file by unopened condition : {}", file_path_));
 		}
 
+		stream_.clear();
 		stream_.seekg(0, std::ios::beg);
+		if (!stream_)
+		{
+			return std::unexpected(std::format("failed to seek file: {}", file_path_));
+		}
 
 		return std::vector<uint8_t>((std::istreambuf_iterator<char>(stream_)), std::istreambuf_iterator<char>());
 	}
 
 	auto File::read_bytes(size_t index, size_t size) -> std::expected<std::vector<uint8_t>, std::string>
 	{
-		if (openmode_ & std::ios::out)
+		if (!(openmode_ & std::ios::in))
 		{
 			return std::unexpected(std::format("cannot read file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
 		}
@@ -238,14 +166,24 @@ namespace Utilities
 			return std::unexpected(std::format("cannot read file by unopened condition : {}", file_path_));
 		}
 
-		stream_.seekg(index, std::ios::beg);
+		if (size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max()) || index > static_cast<size_t>(std::numeric_limits<std::streamoff>::max()))
+		{
+			return std::unexpected("invalid read range");
+		}
+
+		stream_.clear();
+		stream_.seekg(static_cast<std::streamoff>(index), std::ios::beg);
 		if (stream_.fail())
 		{
 			return std::unexpected(std::format("failed to seek position: {} in file: {}", index, file_path_));
 		}
 
 		std::vector<uint8_t> buffer(size);
-		stream_.read(reinterpret_cast<char*>(buffer.data()), size);
+		stream_.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
+		if (stream_.bad() || (stream_.fail() && !stream_.eof()))
+		{
+			return std::unexpected(std::format("cannot read file: {}", file_path_));
+		}
 		buffer.resize(stream_.gcount());
 
 		return buffer;
@@ -253,7 +191,7 @@ namespace Utilities
 
 	auto File::read_lines(bool include_new_line) -> std::expected<std::deque<std::string>, std::string>
 	{
-		if (openmode_ & std::ios::out)
+		if (!(openmode_ & std::ios::in))
 		{
 			return std::unexpected(std::format("cannot read file by wrong openmode : {} -> {}", static_cast<int>(openmode_), file_path_));
 		}
@@ -263,6 +201,7 @@ namespace Utilities
 			return std::unexpected(std::format("cannot read file by unopened condition : {}", file_path_));
 		}
 
+		stream_.clear();
 		stream_.seekg(0, std::ios::beg);
 
 		std::string line;
@@ -277,6 +216,10 @@ namespace Utilities
 			file_lines.push_back(line);
 		}
 
+		if (stream_.bad() || (stream_.fail() && !stream_.eof()))
+		{
+			return std::unexpected(std::format("cannot read file: {}", file_path_));
+		}
 		return file_lines;
 	}
 
@@ -353,7 +296,7 @@ namespace Utilities
 		auto decompressed_bytes = Compressor::decompression(read_data.value(), block_bytes);
 		if (!decompressed_bytes)
 		{
-			return std::unexpected(std::format("cannot compress file : {}", decompressed_bytes.error()));
+			return std::unexpected(std::format("cannot decompress file : {}", decompressed_bytes.error()));
 		}
 
 		auto open_result2 = source.open(path, std::ios::out | std::ios::binary | std::ios::trunc);

@@ -2,7 +2,6 @@
 
 #include "LogTypes.h"
 
-#include <map>
 #include <chrono>
 #include <string>
 #include <optional>
@@ -29,8 +28,6 @@ namespace Utilities
 
 	private:
 		LogTypes log_type_;
-		std::string datetime_format_;
-		std::map<LogTypes, std::string> message_types_;
 		std::chrono::system_clock::time_point time_point_;
 		std::chrono::time_point<std::chrono::high_resolution_clock> end_time_flag_;
 		std::optional<std::chrono::time_point<std::chrono::high_resolution_clock>> start_time_flag_;

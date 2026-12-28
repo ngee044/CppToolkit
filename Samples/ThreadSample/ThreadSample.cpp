@@ -5,6 +5,7 @@
 #include <iostream>
 
 #include "ArgumentParser.h"
+#include "SampleOptions.h"
 #include "Converter.h"
 #include "Job.h"
 #include "Logger.h"
@@ -14,17 +15,12 @@
 #include <expected>
 #include <format>
 
-#include "boost/json.hpp"
-#include "boost/json/parse.hpp"
-
 #include <string>
 #include <vector>
 #include <optional>
 
 using namespace Utilities;
 using namespace Thread;
-
-auto parse_arguments(ArgumentParser& arguments) -> void;
 
 uint32_t max_count_ = 10;
 uint16_t write_interval_ = 1000;
@@ -34,7 +30,10 @@ LogTypes write_console_ = LogTypes::Information;
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
 	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
+	if (!Samples::parse_log_levels(arguments, write_console_, write_file_) || !Samples::parse_count(arguments, "--max_count", max_count_))
+	{
+		return 1;
+	}
 
 	Logger::handle().file_mode(write_file_);
 	Logger::handle().console_mode(write_console_);
@@ -43,7 +42,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 	Logger::handle().start("ThreadSample");
 
-	for (int i = 0; i < max_count_; ++i)
+	for (uint32_t i = 0; i < max_count_; ++i)
 	{
 		std::unique_ptr<ThreadPool> pool = std::make_unique<ThreadPool>();
 		pool->push(std::make_shared<ThreadWorker>(std::vector<JobPriorities>{ JobPriorities::High }));
@@ -64,11 +63,11 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		}
 
 		auto push_result = pool->push(std::make_shared<Job>(JobPriorities::High,
-																			 [i]() -> std::expected<void, std::string>
-																			 {
-																				 Logger::handle().write(LogTypes::Information, std::format("High: {}", i));
-																				 return {};
-																			 }));
+															[i]() -> std::expected<void, std::string>
+															{
+																Logger::handle().write(LogTypes::Information, std::format("High: {}", i));
+																return {};
+															}));
 		if (!push_result)
 		{
 			Logger::handle().write(LogTypes::Error, std::format("Failed to push a job: {}", push_result.error()));
@@ -87,25 +86,4 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	Logger::destroy();
 
 	return 0;
-}
-
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-	auto int_target = arguments.to_int("--write_console_log");
-	if (int_target != std::nullopt)
-	{
-		write_console_ = (LogTypes)int_target.value();
-	}
-
-	int_target = arguments.to_int("--write_file_log");
-	if (int_target != std::nullopt)
-	{
-		write_file_ = (LogTypes)int_target.value();
-	}
-
-	auto uint_target = arguments.to_uint("--max_count");
-	if (uint_target != std::nullopt)
-	{
-		max_count_ = uint_target.value();
-	}
 }

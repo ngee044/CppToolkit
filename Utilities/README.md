@@ -32,8 +32,6 @@ class Log {
 	# start_time_flag(void) optional~time_point~high_resolution_clock~~
 
 	- LogTypes log_type_
-	- string datetime_format_
-	- map message_types_
 	- time_point time_point_
 	- time_point~high_resolution_clock~ end_time_flag_
 	- optional~time_point~high_resolution_clock~~ start_time_flag_
@@ -132,29 +130,26 @@ class Logger {
 
 	+ stop(void) void
 
-	- run(void) void
+	- run(stop_token) void
 	- write_log(const vector~shared_ptr~Log~~&) void
-	- convert_log(const vector~shared_ptr~Log~~&) tuple~vector~string~, vector~string~, vector~string~~
+	- convert_log(const vector~shared_ptr~Log~~&, bool) tuple~vector~string~, vector~string~, vector~string~~
 	- write_console(const vector~string~&) void
-	- write_database(const vector~string~&) void
 	- write_file(const string&, const vector~string~&) deque~string~
 	- backup_file(const string&, const string&) void
 	- backup_file(const deque~string~&, const string&) void
-	- check_life_cycle(const string&) string
+	- check_life_cycle(void) void
 
-	- atomic~bool~ thread_stop_
 	- mutex mutex_
-	- unique_ptr~thread~ thread_
-	- condition_variable condition_
+	- condition_variable_any condition_
+	- optional~jthread::id~ joining_
 
-	- bool database_mode_
+	- atomic~bool~ database_mode_
 	- bool file_backup_mode_
-	- uint16_t write_interval_
-	- uint16_t max_lines_
+	- atomic~uint16_t~ write_interval_
+	- atomic~size_t~ max_lines_
 
-	- LogTypes file_mode_
-	- LogTypes console_mode_
-	- LogTypes log_types_
+	- atomic~LogTypes~ file_mode_
+	- atomic~LogTypes~ console_mode_
 
 	- locale locale_
 	- string log_name_
@@ -163,7 +158,8 @@ class Logger {
 	- atomic~uint16_t~ life_cycle_period_
 	- vector~shared_ptr~Log~~ messages_
 
-	- function~bool(const string&, const vector~string~&)~ notification_
+	- shared_ptr~DatabaseNotification~ notification_
+	- jthread thread_
 
 	+ handle(void)$ Logger&
 	+ destroy(void)$ void
@@ -186,9 +182,9 @@ class File {
 	+ write_bytes(const vector~uint8_t~&) expected~void, string~
 	+ write_lines(const deque~string~&, bool) expected~void, string~
 	+ write_lines(const vector~string~&, bool) expected~void, string~
-	+ read_bytes(void) tuple~optional~vector~uint8_t~~, optional~string~~
-	+ read_bytes(size_t, size_t) tuple~optional~vector~uint8_t~~, optional~string~~
-	+ read_lines(bool) tuple~optional~deque~string~~, optional~string~~
+	+ read_bytes(void) expected~vector~uint8_t~, string~
+	+ read_bytes(size_t, size_t) expected~vector~uint8_t~, string~
+	+ read_lines(bool) expected~deque~string~, string~
 	+ close(void) void
 
 	+ compression(const string&, uint16_t)$ expected~void, string~
@@ -205,16 +201,17 @@ class Folder {
 
 	+ create_folder(const string&) expected~void, string~
 	+ delete_folder(const string&) expected~void, string~
-	+ get_folders(const string&, bool) tuple~optional~vector~string~~, optional~string~~
-	+ get_files(const string&, bool, const vector~string~&) tuple~optional~vector~string~~, optional~string~~
+	+ get_folders(const string&, bool) expected~vector~string~, string~
+	+ get_files(const string&, bool, const vector~string~&) expected~vector~string~, string~
 
 	+ compression(const string&, const string&, bool, const vector~string~&, uint16_t)$ expected~void, string~
 	+ decompression(const string&, const string&, uint16_t)$ expected~void, string~
 }
 
 class Compressor {
-	+ compression(const vector~uint8_t~&, uint16_t)$ tuple~optional~vector~uint8_t~~, optional~string~~
-	+ decompression(const vector~uint8_t~&, uint16_t)$ tuple~optional~vector~uint8_t~~, optional~string~~
+	+ compression(const vector~uint8_t~&, uint16_t)$ expected~vector~uint8_t~, string~
+	+ decompression(const vector~uint8_t~&, uint16_t)$ expected~vector~uint8_t~, string~
+	+ decompression(const vector~uint8_t~&, uint16_t, size_t)$ expected~vector~uint8_t~, string~
 }
 
 StringLog --|> Log
@@ -228,70 +225,43 @@ Logger "1" o--> "0..n" Log
 Logger "1" --> "1" LogTypes
 ```
 
-
-- Log에서 사용된 map은 다음과 같은 자료형으로 구성됩니다.
-```
-std::map<LogTypes, std::string> message_types_
-```
-
 ## Logger 사용법
-``` C++
-#include <iostream>
 
+```cpp
 #include "Logger.h"
-#include "ArgumentParser.h"
-
-#include <format>
 
 using namespace Utilities;
 
-auto parse_arguments(ArgumentParser& arguments) -> void;
-
-bool write_file_ = false;
-bool write_console_ = true;
-LogTypes type_ = LogTypes::Information;
-
-auto main(int32_t argc, char* argv[]) -> int32_t
+auto main(void) -> int
 {
-	ArgumentParser arguments(argc, argv);
-	parse_arguments(arguments);
-
-	Logger::handle().target_type(type_);
-	Logger::handle().file_mode(write_file_);
-	Logger::handle().console_mode(write_console_);
-	Logger::handle().log_root(arguments.program_folder());
-
-	Logger::handle().start("LogSample");
-
-	for (int32_t i = 0; i < 10000; ++i)
-	{
-		Logger::handle().write(LogTypes::Information, std::format("Log test {}", i));
-	}
-
-	Logger::handle().stop();
+	auto& logger = Logger::handle();
+	logger.file_mode(LogTypes::None);
+	logger.console_mode(LogTypes::Information);
+	logger.start("LogSample");
+	logger.write(LogTypes::Information, "Ready");
+	logger.stop();
 	Logger::destroy();
-
 	return 0;
 }
-
-auto parse_arguments(ArgumentParser& arguments) -> void
-{
-	auto int_target = arguments.to_int("--logging_level");
-	if (int_target != std::nullopt)
-	{
-		type_ = (LogTypes)int_target.value();
-	}
-
-	auto bool_target = arguments.to_bool("--write_console_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_console_ = bool_target.value();
-	}
-
-	bool_target = arguments.to_bool("--write_file_log");
-	if (bool_target != std::nullopt && *bool_target)
-	{
-		write_file_ = bool_target.value();
-	}
-}
 ```
+
+- 로그 레벨은 `LogTypes`로 지정합니다. [Log.cpp](Log.cpp)의 `type_name()`은 레벨별 이름을 상수 배열에서 조회하고, 이름이 비어 있으면 JSON의 `message_type` 필드를 생략합니다.
+- 파일과 콘솔을 모두 끈 상태에서 DB로만 보내려면 시작 전에 `database_mode(true)`와 `set_notification_for_database(...)`를 함께 설정합니다.
+- `start()` 전에 전달한 메시지와 `stop()` 후의 메시지는 대기열에 저장하지 않습니다. `stop()`은 이미 받은 메시지의 처리를 기다립니다. 모든 워커가 종료된 뒤 프로세스를 마칠 때 한 번 `Logger::destroy()`를 호출합니다.
+- `log_root()`의 보존 기간 정리는 현재 로그 이름에 해당하는 `<이름>_YYYY-MM-DD.log` 일반 파일에 적용합니다. 다른 이름의 로그와 심볼릭 링크는 유지합니다.
+
+## 압축 및 파일 입출력
+
+`Compressor::compression(data, block_bytes)`와 `Compressor::decompression(data, block_bytes)`는 성공 시 바이트 벡터를, 실패 시 오류 문자열을 담은 `std::expected`를 반환합니다. 기본 블록 크기는 1024바이트입니다. 잘린 블록과 길이 불일치는 오류이며 일부만 복원된 데이터를 반환하지 않습니다. `decompression(data, block_bytes, max_output_bytes)`로 누적 복원 크기를 제한할 수 있습니다.
+
+`Folder::decompression()`에는 다른 프로세스가 변경하지 않는 전용 디렉터리를 지정합니다. 아카이브의 각 항목은 상대 경로와 데이터가 모두 유효할 때 복원합니다. 상위 디렉터리로 이동하거나 하위 심볼릭 링크 또는 다중 하드 링크를 거치는 항목은 거부합니다. 정상 항목은 같은 이름의 일반 파일을 덮어쓰며 이후 오류가 발생해도 앞서 복원한 항목은 유지합니다.
+
+경로를 받는 `File` 생성자는 스트림을 열어 둡니다. 열기 실패를 직접 확인하려면 기본 생성 후 `open()` 결과를 검사합니다. `std::ios::in | std::ios::out`으로 연 파일은 끝까지 읽은 다음에도 쓸 수 있습니다. 검증을 구성할 때는 [로컬 테스트 하네스](../docs/harness/README.md)를 참고하세요.
+
+## 문자열과 인자 처리
+
+`Converter`는 Boost.Nowide의 UTF 변환을 사용합니다. UTF-8, UTF-16, UTF-32와 `wchar_t` 사이에서 문자열 길이를 기준으로 내장 NUL을 보존하고 유효하지 않은 입력을 U+FFFD로 대체합니다. 기존 `std::locale` 매개변수는 유지하지만 사용자 정의 `codecvt` 변환 규칙은 적용하지 않습니다.
+
+`ArgumentParser`는 `--key value`와 `--key=value`를 인식합니다. 옵션 뒤에 값이 없거나 다음 옵션이 오면 빈 문자열로 저장합니다. 값 자체가 `--`로 시작할 때는 `--key=--value`로 전달하세요.
+
+정수 변환은 앞뒤 공백과 선행 `+`를 허용합니다. 빈 값, 숫자 뒤의 문자, 범위 초과 또는 부호 없는 형식의 음수는 `std::nullopt`를 반환합니다. 옵션 생략과 잘못된 값을 구분할 때는 `to_string()`으로 입력 유무도 확인하세요.

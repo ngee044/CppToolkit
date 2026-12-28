@@ -21,7 +21,7 @@ namespace AWSService
 		AWSSQSPublisher(const Aws::Client::ClientConfiguration& config = {});
 		AWSSQSPublisher(const std::string& access_key_id, const std::string& secret_key, const std::string& target_region = Aws::Region::US_EAST_1);
 		AWSSQSPublisher(const std::string& access_key_id, const std::string& secret_key, const Aws::Client::ClientConfiguration& config);
-		~AWSSQSPublisher();
+		~AWSSQSPublisher() override;
 
 		// Send to an explicitly named queue.
 		auto send_message_to(const Aws::String& queue_url,

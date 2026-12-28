@@ -1,18 +1,12 @@
 #pragma once
-#include "KafkaBase.h"
 
+#include "KafkaBase.h"
 #include "DeliveryResult.hpp"
 
-#include <future>
-#include <memory>
-#include <string>
-#include <tuple>
-#include <optional>
 #include <expected>
-#include <mutex>
-#include <unordered_map>
-#include <queue>
-
+#include <span>
+#include <string>
+#include <vector>
 
 namespace Kafka
 {
@@ -20,20 +14,21 @@ namespace Kafka
 	{
 	public:
 		KafkaQueueEmitter(const KafkaConfig& config);
-		virtual ~KafkaQueueEmitter();
+		~KafkaQueueEmitter(void) override;
 
 		auto send(const KafkaMessage& message) -> DeliveryResult;
 		auto send_batch(const std::vector<KafkaMessage>& messages) -> std::vector<DeliveryResult>;
 
-		auto flush() -> void;
-		auto close() -> void;
+		auto flush(void) -> void;
+		auto close(void) -> void;
 
 	protected:
-		auto connect() -> std::expected<void, std::string> override;
-		auto disconnect() -> std::expected<void, std::string> override;
+		auto connect(void) -> std::expected<void, std::string> override;
+		auto disconnect(void) -> std::expected<void, std::string> override;
 
 		auto create_producer_record(const KafkaMessage& message) -> kafka::clients::producer::ProducerRecord;
 
-
+	private:
+		auto send_records(std::span<const KafkaMessage> messages) -> std::vector<DeliveryResult>;
 	};
-}
+} // namespace Kafka

@@ -12,3 +12,21 @@ A versatile collection of C++ modules and utilities designed to streamline and e
 - **CMake Build System**: Consistent build configuration across multiple platforms.
 - **Extensible**: Easily integrate new modules or adapt existing ones.
 
+## Build
+
+Use CMake 3.20 or later, Ninja, a C++23 toolchain with `std::expected` and `std::jthread`, and a [vcpkg](https://github.com/microsoft/vcpkg) checkout at `../vcpkg`.
+
+```sh
+./build.sh
+./build/bin/ThreadSample --max_count 3
+```
+
+Run `FRESH_DEPS=1 ./build.sh` after changing the manifest. The build uses an installed Boost 1.93.0 or newer with `asio_core`, `dll_std_fs`, `json` and `nowide`. If CMake finds no matching Boost package and no Boost headers target is loaded, it downloads the [Boost 1.93.0 release](https://www.boost.org/releases/1.93.0/) and verifies its SHA-256 digest. The root build caches the 114 MiB archive in `.cache/downloads/`.
+
+If a partial installation defines `Boost::headers` but lacks a required component, configuration stops. For a partial installation or an offline build, start in a fresh build directory and point `Boost_DIR` to a complete installation or set `-DFETCHCONTENT_SOURCE_DIR_BOOST=/path/to/boost` to use an extracted Boost CMake source tree. The explicit source path takes priority over package discovery. If a parent project already loads Boost, provide all four components from one installation. See [Boost configuration](cmake/Boost.cmake).
+
+Use `add_subdirectory` to integrate CppToolkit. Linking `Thread` provides the ThreadPool headers, Utilities and the C++23 requirement. Set `BUILD_SAMPLES=OFF` to omit sample executables.
+
+## Local verification
+
+Use the [local test harness guide](docs/harness/README.md) to create your own checks in `Tests/`. Git ignores this directory. The framework build has no test framework dependency and does not register tests. The [sample scenarios](docs/sample_test_cases.md) describe expected behavior by module.

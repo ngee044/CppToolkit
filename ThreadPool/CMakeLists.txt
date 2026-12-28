@@ -25,7 +25,4 @@ project(${LIBRARY_NAME} VERSION 1.0.0.0)
 add_library(${LIBRARY_NAME} ${HEADER_FILES} ${SOURCE_FILES})
 target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-find_package(Boost REQUIRED COMPONENTS json)
-target_link_libraries(${LIBRARY_NAME} PUBLIC Boost::json)
-
-target_link_libraries(${LIBRARY_NAME} PUBLIC Utilities)
+target_link_libraries(${LIBRARY_NAME} PUBLIC Utilities Boost::json)

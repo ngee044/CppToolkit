@@ -4,6 +4,9 @@
 #include <string>
 
 #include <boost/json.hpp>
+#include <boost/version.hpp>
+
+static_assert(BOOST_VERSION >= 109300, "CppToolkit requires Boost 1.93.0 or newer. Check the include path order.");
 
 namespace Utilities
 {
