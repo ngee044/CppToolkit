@@ -186,6 +186,7 @@ class File {
 	+ read_bytes(size_t, size_t) expected~vector~uint8_t~, string~
 	+ read_lines(bool) expected~deque~string~, string~
 	+ close(void) void
+	+ replace(const string&, writer, openmode, const locale&)$ expected~void, string~
 
 	+ compression(const string&, uint16_t)$ expected~void, string~
 	+ decompression(const string&, uint16_t)$ expected~void, string~
@@ -255,6 +256,12 @@ auto main(void) -> int
 `Compressor::compression(data, block_bytes)`와 `Compressor::decompression(data, block_bytes)`는 성공 시 바이트 벡터를, 실패 시 오류 문자열을 담은 `std::expected`를 반환합니다. 기본 블록 크기는 1024바이트입니다. 잘린 블록과 길이 불일치는 오류이며 일부만 복원된 데이터를 반환하지 않습니다. `decompression(data, block_bytes, max_output_bytes)`로 누적 복원 크기를 제한할 수 있습니다.
 
 `Folder::decompression()`에는 다른 프로세스가 변경하지 않는 전용 디렉터리를 지정합니다. 아카이브의 각 항목은 상대 경로와 데이터가 모두 유효할 때 복원합니다. 상위 디렉터리로 이동하거나 하위 심볼릭 링크 또는 다중 하드 링크를 거치는 항목은 거부합니다. 정상 항목은 같은 이름의 일반 파일을 덮어쓰며 이후 오류가 발생해도 앞서 복원한 항목은 유지합니다.
+
+`File::replace(path, writer)`는 대상과 같은 디렉터리에 임시 파일을 배타적으로 생성합니다. `writer(File&)`가 성공을 반환하고 파일을 닫는 데 성공한 뒤에만 대상을 교체합니다. 콜백에서 파일을 다시 열거나 닫지 마세요. 파일 변환, 폴더 묶기와 복원, 줄 수 제한 로그, S3 다운로드, DatabaseClient의 결과 저장에 이 방식을 사용합니다.
+
+대상은 쓰기 가능한 일반 파일이거나 새 경로여야 합니다. 심볼릭 링크·다중 하드 링크·특수 파일은 교체할 수 없습니다. 기존 파일의 일반 권한 비트를 적용하고 POSIX에서 소유자나 그룹이 바뀌면 거부합니다. ACL과 확장 속성은 복제하지 않습니다. 같은 디렉터리에 파일을 생성하고 교체할 권한이 필요하며, 다른 작성자가 경로를 바꾸지 않는 환경을 사용하세요. 정전 시 저장 장치의 영속성까지 보장하지 않습니다.
+
+폴더 묶기와 복원은 파일 이름 첫 글자의 U+FEFF를 보존합니다. 아카이브가 입력이나 복원할 파일과 겹치면 오류를 반환합니다. `Folder::compression`과 `Folder::decompression`의 `block_bytes` 인자는 호환성을 위해 유지하며 현재 묶음 형식에는 사용하지 않습니다.
 
 경로를 받는 `File` 생성자는 스트림을 열어 둡니다. 열기 실패를 직접 확인하려면 기본 생성 후 `open()` 결과를 검사합니다. `std::ios::in | std::ios::out`으로 연 파일은 끝까지 읽은 다음에도 쓸 수 있습니다.
 

@@ -3,7 +3,6 @@
 #include "File.h"
 #include "NetworkConstexpr.h"
 #include "Combiner.h"
-#include "Converter.h"
 
 #include <filesystem>
 #include <locale>
@@ -54,7 +53,8 @@ namespace Network
 		size_t index = 0;
 		auto guid = Combiner::divide(file_information, index);
 		auto file_index = Combiner::divide(file_information, index);
-		auto file_path = Converter::to_string(Combiner::divide(file_information, index));
+		const auto path_bytes = Combiner::divide(file_information, index);
+		const std::string file_path(path_bytes.begin(), path_bytes.end());
 		auto file_message = Combiner::divide(file_information, index);
 
 		std::error_code error;

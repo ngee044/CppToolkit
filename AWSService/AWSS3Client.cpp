@@ -1,4 +1,5 @@
 #include "AWSS3Client.h"
+#include "File.h"
 #include "aws/s3/model/CreateBucketRequest.h"
 #include "aws/s3/model/DeleteBucketRequest.h"
 #include "aws/s3/model/DeleteObjectRequest.h"
@@ -17,6 +18,7 @@
 #include <array>
 #include <format>
 #include <fstream>
+#include <filesystem>
 
 namespace AWSService
 {
@@ -106,28 +108,34 @@ namespace AWSService
 			return std::unexpected(std::format("Failed to download file: {}", outcome.GetError().GetMessage().c_str()));
 		}
 
-		Aws::OFStream output(file_name.c_str(), std::ios::out | std::ios::binary);
-		if (!output)
+		const std::string path(file_name.data(), file_name.size());
+		const auto parent = std::filesystem::path(path).parent_path();
+		std::error_code error;
+		if (!parent.empty() && !std::filesystem::is_directory(parent, error))
 		{
 			return std::unexpected("Failed to open S3 download destination");
 		}
+
 		auto result = outcome.GetResultWithOwnership();
 		auto& body = result.GetBody();
-		std::array<char, 64 * 1024> buffer;
-		while (body.read(buffer.data(), buffer.size()) || body.gcount() > 0)
+		const auto write_body = [&body](Utilities::File& output) -> std::expected<void, std::string>
 		{
-			if (!output.write(buffer.data(), body.gcount()))
+			std::array<char, 64 * 1024> buffer;
+			while (body.read(buffer.data(), buffer.size()) || body.gcount() > 0)
 			{
-				return std::unexpected("Failed to write S3 download");
+				auto written = output.write_bytes(reinterpret_cast<const uint8_t*>(buffer.data()), static_cast<size_t>(body.gcount()));
+				if (!written)
+				{
+					return written;
+				}
 			}
-		}
-		output.close();
-		if (!body.eof() || body.bad() || !output)
-		{
-			return std::unexpected("Failed to complete S3 download");
-		}
-
-		return {};
+			if (!body.eof() || body.bad())
+			{
+				return std::unexpected("Failed to complete S3 download");
+			}
+			return {};
+		};
+		return Utilities::File::replace(path, write_body);
 	}
 
 	auto AWSS3Client::delete_file(const Aws::String& bucket_name, const Aws::String& object_name) -> std::expected<void, std::string>

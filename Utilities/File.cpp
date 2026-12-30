@@ -3,11 +3,17 @@
 #include "Logger.h"
 #include "Converter.h"
 #include "Compressor.h"
+#include "Generator.h"
 
 #include <format>
 
 #include <limits>
+#include <stdexcept>
 #include <filesystem>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace Utilities
 {
@@ -31,6 +37,10 @@ namespace Utilities
 	auto File::open(const std::string& path, const std::ios_base::openmode& mode, const std::locale& locale) -> std::expected<void, std::string>
 	{
 		close();
+		if (path.contains('\0'))
+		{
+			return std::unexpected("file path contains an embedded NUL byte");
+		}
 		file_path_ = path;
 		openmode_ = mode;
 
@@ -107,6 +117,22 @@ namespace Utilities
 
 	namespace
 	{
+		auto read_file_for_replacement(const std::string& path) -> std::expected<std::vector<uint8_t>, std::string>
+		{
+			std::error_code error;
+			if (path.contains('\0') || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)))
+			{
+				return std::unexpected(std::format("cannot convert a non-regular file: {}", path));
+			}
+			File source;
+			auto opened = source.open(path, std::ios::in | std::ios::binary);
+			if (!opened)
+			{
+				return std::unexpected(opened.error());
+			}
+			return source.read_bytes();
+		}
+
 		template <typename Lines> auto write_text(File& file, const Lines& lines, bool append_newline) -> std::expected<void, std::string>
 		{
 			std::string text;
@@ -266,22 +292,112 @@ namespace Utilities
 		file_path_ = "";
 	}
 
-	auto File::compression(const std::string& path, uint16_t block_bytes) -> std::expected<void, std::string>
+	auto File::replace(const std::string& path,
+					   const std::function<std::expected<void, std::string>(File&)>& write,
+					   std::ios_base::openmode mode,
+					   const std::locale& locale) -> std::expected<void, std::string>
 	{
-		File source;
-		auto open_result = source.open(path, std::ios::in | std::ios::binary);
-		if (!open_result)
+		namespace fs = std::filesystem;
+		if (path.empty() || path.contains('\0') || !write || (mode & ~(std::ios::out | std::ios::trunc | std::ios::binary)) != std::ios_base::openmode{})
 		{
-			return std::unexpected(open_result.error());
+			return std::unexpected("invalid file replacement");
+		}
+		const fs::path target(path);
+		std::error_code error;
+		const auto status = fs::symlink_status(target, error);
+		const bool existing = status.type() != fs::file_type::not_found;
+		if (existing)
+		{
+			// A rename only requires a writable directory. Check access to the file itself as well.
+			if (!fs::is_regular_file(status) || fs::hard_link_count(target, error) != 1 || !std::ofstream(target, std::ios::app))
+			{
+				return std::unexpected(std::format("cannot replace file: {}", path));
+			}
 		}
 
-		auto read_data = source.read_bytes();
+		struct PendingFile
+		{
+			File output;
+			fs::path temporary;
+
+			~PendingFile(void)
+			{
+				if (!temporary.empty())
+				{
+					output.close();
+					std::error_code ignored;
+					fs::remove(temporary, ignored);
+				}
+			}
+		} pending;
+
+		fs::path temporary;
+		try
+		{
+			temporary = target.parent_path() / std::format(".{}.tmp", Generator::guid());
+		}
+		catch (const std::runtime_error& exception)
+		{
+			return std::unexpected(exception.what());
+		}
+		auto opened = pending.output.open(temporary.string(), std::ios::out | std::ios::noreplace | (mode & std::ios::binary), locale);
+		if (!opened)
+		{
+			return opened;
+		}
+		pending.temporary = std::move(temporary);
+		if (existing)
+		{
+#ifndef _WIN32
+			struct stat original{}, replacement{};
+			if (::lstat(target.c_str(), &original) != 0 || ::lstat(pending.temporary.c_str(), &replacement) != 0 || original.st_uid != replacement.st_uid
+				|| original.st_gid != replacement.st_gid)
+			{
+				return std::unexpected(std::format("cannot preserve file owner and group for {}", path));
+			}
+#endif
+			fs::permissions(pending.temporary, status.permissions() & fs::perms::all, error);
+			if (error)
+			{
+				return std::unexpected(std::format("cannot preserve permissions for {}: {}", path, error.message()));
+			}
+		}
+
+		auto written = write(pending.output);
+		if (!written)
+		{
+			return written;
+		}
+		if (pending.output.file_path_ != pending.temporary.string())
+		{
+			return std::unexpected("replacement writer changed the output file");
+		}
+		pending.output.close();
+		if (!pending.output.stream_)
+		{
+			return std::unexpected(std::format("cannot complete file: {}", path));
+		}
+		const auto current = fs::symlink_status(target, error);
+		if (current.type() != status.type() || (existing && (current.permissions() != status.permissions() || fs::hard_link_count(target, error) != 1)))
+		{
+			return std::unexpected(std::format("destination changed while writing: {}", path));
+		}
+		fs::rename(pending.temporary, target, error);
+		if (error)
+		{
+			return std::unexpected(std::format("cannot replace {}: {}", path, error.message()));
+		}
+		pending.temporary.clear();
+		return {};
+	}
+
+	auto File::compression(const std::string& path, uint16_t block_bytes) -> std::expected<void, std::string>
+	{
+		auto read_data = read_file_for_replacement(path);
 		if (!read_data)
 		{
-			source.close();
 			return std::unexpected(read_data.error());
 		}
-		source.close();
 
 		auto compressed_bytes = Compressor::compression(read_data.value(), block_bytes);
 		if (!compressed_bytes)
@@ -289,39 +405,16 @@ namespace Utilities
 			return std::unexpected(std::format("cannot compress file : {}", compressed_bytes.error()));
 		}
 
-		auto open_result2 = source.open(path, std::ios::out | std::ios::binary | std::ios::trunc);
-		if (!open_result2)
-		{
-			return std::unexpected(open_result2.error());
-		}
-
-		auto write_result = source.write_bytes(compressed_bytes.value());
-		if (!write_result)
-		{
-			source.close();
-			return std::unexpected(write_result.error());
-		}
-		source.close();
-
-		return {};
+		return replace(path, [&compressed_bytes](File& output) { return output.write_bytes(*compressed_bytes); });
 	}
 
 	auto File::decompression(const std::string& path, uint16_t block_bytes) -> std::expected<void, std::string>
 	{
-		File source;
-		auto open_result = source.open(path, std::ios::in | std::ios::binary);
-		if (!open_result)
-		{
-			return std::unexpected(open_result.error());
-		}
-
-		auto read_data = source.read_bytes();
+		auto read_data = read_file_for_replacement(path);
 		if (!read_data)
 		{
-			source.close();
 			return std::unexpected(read_data.error());
 		}
-		source.close();
 
 		auto decompressed_bytes = Compressor::decompression(read_data.value(), block_bytes);
 		if (!decompressed_bytes)
@@ -329,20 +422,6 @@ namespace Utilities
 			return std::unexpected(std::format("cannot decompress file : {}", decompressed_bytes.error()));
 		}
 
-		auto open_result2 = source.open(path, std::ios::out | std::ios::binary | std::ios::trunc);
-		if (!open_result2)
-		{
-			return std::unexpected(open_result2.error());
-		}
-
-		auto write_result = source.write_bytes(decompressed_bytes.value());
-		if (!write_result)
-		{
-			source.close();
-			return std::unexpected(write_result.error());
-		}
-		source.close();
-
-		return {};
+		return replace(path, [&decompressed_bytes](File& output) { return output.write_bytes(*decompressed_bytes); });
 	}
 }

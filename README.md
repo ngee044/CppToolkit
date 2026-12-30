@@ -14,7 +14,7 @@ A versatile collection of C++ modules and utilities designed to streamline and e
 
 ## Build
 
-Use CMake 3.20 or later, Ninja, a C++23 toolchain with `std::expected` and `std::jthread`, and a [vcpkg](https://github.com/microsoft/vcpkg) checkout at `../vcpkg`.
+Use CMake 3.20 or later, Ninja, a C++23 toolchain with `std::expected`, `std::jthread` and `std::ios::noreplace`, and a [vcpkg](https://github.com/microsoft/vcpkg) checkout at `../vcpkg`.
 
 ```sh
 ./build.sh
@@ -26,6 +26,13 @@ Run `FRESH_DEPS=1 ./build.sh` after changing the manifest. The build uses an ins
 If a partial installation defines `Boost::headers` but lacks a required component, configuration stops. For a partial installation or an offline build, start in a fresh build directory and point `Boost_DIR` to a complete installation or set `-DFETCHCONTENT_SOURCE_DIR_BOOST=/path/to/boost` to use an extracted Boost CMake source tree. The explicit source path takes priority over package discovery. If a parent project already loads Boost, provide all four components from one installation. See [Boost configuration](cmake/Boost.cmake).
 
 Use `add_subdirectory` to integrate CppToolkit. Linking `Thread` provides the ThreadPool headers, Utilities and the C++23 requirement. Set `BUILD_SAMPLES=OFF` to omit sample executables.
+
+## Runtime behavior
+
+- [File replacement](Utilities/README.md) requires a writable destination directory. File conversion, archive operations, bounded logs and S3 downloads stage each output in that directory before replacing the destination.
+- Redis `lpush`, `rpush`, `zadd` and `xadd` with a positive TTL require `EVAL`, the write command and `EXPIRE`. A failed write leaves the expiry unchanged. A single batch must fit the server's Lua argument stack. Oversized batches may fail before writing. Calls without a positive TTL use the native command.
+- Kafka `wait_stop()` waits for the current run. It returns immediately before startup or after shutdown and rejects a simultaneous second waiter. RabbitMQ consumers support multiple queues on one channel per instance. TLS verification options apply even without an explicit CA path.
+- PostgreSQL queries reject embedded NUL bytes. A `text[]` result maps SQL NULL elements to empty strings and preserves literal `"NULL"` values.
 
 ## Local verification
 

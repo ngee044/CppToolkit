@@ -14,12 +14,7 @@ using namespace Utilities;
 
 namespace Kafka
 {
-	KafkaBase::KafkaBase(const KafkaConfig& config)
-		: config_(config)
-		, thread_pool_(nullptr)
-		, status_(KafkaStatus::Disconnected)
-	{
-	}
+	KafkaBase::KafkaBase(const KafkaConfig& config) : thread_pool_(nullptr), status_(KafkaStatus::Disconnected), config_(config) {}
 
 	KafkaBase::~KafkaBase()
 	{
@@ -65,6 +60,9 @@ namespace Kafka
 			return std::unexpected(started.error());
 		}
 
+		std::scoped_lock lock(stop_mutex_);
+		stop_promise_ = std::make_unique<std::promise<void>>();
+		stop_future_ = stop_promise_->get_future();
 		return {};
 	}
 
@@ -72,14 +70,19 @@ namespace Kafka
 	{
 		std::future<void> wait_future;
 		{
-			std::lock_guard<std::mutex> lock(stop_mutex_);
-			stop_promise_ = std::make_unique<std::promise<void>>();
-			stop_future_ = stop_promise_->get_future();
+			std::scoped_lock lock(stop_mutex_);
+			if (!stop_promise_)
+			{
+				return {};
+			}
+			if (!stop_future_.valid())
+			{
+				return std::unexpected("already waiting for stop");
+			}
 			wait_future = std::move(stop_future_);
 		}
 
 		wait_future.wait();
-
 		return {};
 	}
 
@@ -101,6 +104,7 @@ namespace Kafka
 				{
 				}
 				stop_promise_.reset();
+				stop_future_ = {};
 			}
 		}
 

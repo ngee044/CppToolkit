@@ -9,6 +9,7 @@
 
 #include <format>
 #include <expected>
+#include <filesystem>
 
 #include <string>
 #include <type_traits>
@@ -43,14 +44,14 @@ std::string operation_ = "select";
 auto join_strings(const std::vector<std::string>& values) -> std::string
 {
 	std::string result;
-	for (const auto& value : values)
+	for (size_t i = 0; i < values.size(); ++i)
 	{
-		if (!result.empty())
+		if (i != 0)
 		{
 			result += ", ";
 		}
 
-		result += value;
+		result += values[i];
 	}
 
 	return result;
@@ -119,6 +120,18 @@ auto run_query() -> std::expected<void, std::string>
 {
 	if (!query_file_.empty())
 	{
+		if (operation_ == "select" && !output_file_.empty())
+		{
+			std::error_code error;
+			if (std::filesystem::exists(output_file_, error) && std::filesystem::equivalent(query_file_, output_file_, error))
+			{
+				return std::unexpected("The output file must differ from the query file.");
+			}
+			if (error)
+			{
+				return std::unexpected(std::format("Failed to compare query and output files: {}", error.message()));
+			}
+		}
 		File file;
 		if (auto opened = file.open(query_file_, std::ios::binary | std::ios::in); !opened)
 		{
@@ -158,48 +171,49 @@ auto run_query() -> std::expected<void, std::string>
 		return std::unexpected(std::format("Query execution failed: {}", rows.error()));
 	}
 
-	File output;
-	if (!output_file_.empty())
+	const auto print_rows = [&rows](File* output) -> std::expected<void, std::string>
 	{
-		if (auto opened = output.open(output_file_, std::ios::binary | std::ios::out); !opened)
+		for (const auto& row : *rows)
 		{
-			return std::unexpected(std::format("Failed to open output file: {}", opened.error()));
-		}
-	}
-
-	for (const auto& row : *rows)
-	{
-		std::string row_string;
-		for (const auto& column : row)
-		{
-			std::visit(
-				[&](const auto& value)
-				{
-					if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::vector<std::string>>)
-					{
-						row_string += std::format("{{{}}}", join_strings(value));
-					}
-					else
-					{
-						row_string += std::format("{} ", value);
-					}
-				},
-				column);
-		}
-		Logger::handle().write(LogTypes::Information, std::format("Row: {}", row_string));
-		if (!output_file_.empty())
-		{
-			if (auto written = output.write_lines(std::vector<std::string>{ row_string }, true); !written)
+			std::string row_string;
+			for (const auto& column : row)
 			{
-				return std::unexpected(std::format("Failed to write output file: {}", written.error()));
+				std::visit(
+					[&](const auto& value)
+					{
+						if constexpr (std::is_same_v<std::decay_t<decltype(value)>, std::vector<std::string>>)
+						{
+							row_string += std::format("{{{}}}", join_strings(value));
+						}
+						else
+						{
+							row_string += std::format("{} ", value);
+						}
+					},
+					column);
+			}
+			Logger::handle().write(LogTypes::Information, std::format("Row: {}", row_string));
+			if (output != nullptr)
+			{
+				if (auto written = output->write_lines(std::vector<std::string>{ row_string }, true); !written)
+				{
+					return std::unexpected(std::format("Failed to write output file: {}", written.error()));
+				}
 			}
 		}
-	}
-	if (!output_file_.empty())
+		return {};
+	};
+	if (output_file_.empty())
 	{
-		output.close();
-		Logger::handle().write(LogTypes::Information, std::format("Results written to file: {}", output_file_));
+		return print_rows(nullptr);
 	}
+
+	auto saved = File::replace(output_file_, [&print_rows](File& output) { return print_rows(&output); });
+	if (!saved)
+	{
+		return std::unexpected(std::format("Failed to save output file: {}", saved.error()));
+	}
+	Logger::handle().write(LogTypes::Information, std::format("Results written to file: {}", output_file_));
 	return {};
 }
 

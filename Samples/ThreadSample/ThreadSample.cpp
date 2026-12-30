@@ -42,6 +42,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 	Logger::handle().start("ThreadSample");
 
+	int32_t exit_code = 0;
 	for (uint32_t i = 0; i < max_count_; ++i)
 	{
 		std::unique_ptr<ThreadPool> pool = std::make_unique<ThreadPool>();
@@ -50,6 +51,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		auto start_result = pool->start();
 		if (!start_result)
 		{
+			exit_code = 1;
 			Logger::handle().write(LogTypes::Error, std::format("Failed to start a thread pool: {}", start_result.error()));
 			pool.reset();
 
@@ -59,6 +61,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		auto removed = pool->remove_workers(JobPriorities::Normal);
 		if (!removed)
 		{
+			exit_code = 1;
 			Logger::handle().write(LogTypes::Error, std::format("Failed to remove a worker: {}", removed.error()));
 		}
 
@@ -70,12 +73,14 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 															}));
 		if (!push_result)
 		{
+			exit_code = 1;
 			Logger::handle().write(LogTypes::Error, std::format("Failed to push a job: {}", push_result.error()));
 		}
 
 		auto stop_result = pool->stop();
 		if (!stop_result)
 		{
+			exit_code = 1;
 			Logger::handle().write(LogTypes::Error, std::format("Failed to stop a thread pool: {}", stop_result.error()));
 		}
 
@@ -85,5 +90,5 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	Logger::handle().stop();
 	Logger::destroy();
 
-	return 0;
+	return exit_code;
 }
