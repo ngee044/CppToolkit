@@ -125,12 +125,17 @@ namespace Network
 	auto NetworkServer::send_to_sessions(const std::string& id, const std::string& sub_id, const std::function<std::expected<void, std::string>(NetworkSession&)>& send)
 		-> std::expected<void, std::string>
 	{
+		if (id.empty() && !sub_id.empty())
+		{
+			return std::unexpected("a session sub-ID requires a client ID");
+		}
 		std::vector<std::shared_ptr<NetworkSession>> snapshot;
 		{
 			std::scoped_lock lock(mutex_);
 			snapshot = sessions_;
 		}
 
+		bool matched = false;
 		std::string broadcast_error;
 		for (const auto& session : snapshot)
 		{
@@ -138,6 +143,7 @@ namespace Network
 			{
 				continue;
 			}
+			matched = true;
 			auto result = send(*session);
 			if (result)
 			{
@@ -152,6 +158,10 @@ namespace Network
 				broadcast_error += "; ";
 			}
 			broadcast_error += result.error();
+		}
+		if (!id.empty() && !matched)
+		{
+			return std::unexpected("no matching client session");
 		}
 		if (!broadcast_error.empty())
 		{

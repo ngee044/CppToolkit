@@ -7,6 +7,30 @@
 
 namespace Redis
 {
+	namespace
+	{
+		template <typename Result>
+		auto write_with_ttl(sw::redis::Redis& redis, const std::string& key, std::string_view command, const std::vector<std::string>& values, long ttl_seconds) -> Result
+		{
+			// EXEC continues after a failed write. redis.call stops the script before EXPIRE on error.
+			constexpr auto script = R"(
+				if redis.acl_check_cmd and not redis.acl_check_cmd('EXPIRE', KEYS[1], ARGV[2]) then
+					return redis.error_reply('EXPIRE permission required')
+				end
+				local result = redis.call(ARGV[1], KEYS[1], unpack(ARGV, 3))
+				if redis.call('EXPIRE', KEYS[1], ARGV[2]) ~= 1 then
+					return redis.error_reply('Failed to set TTL')
+				end
+				return result
+			)";
+			const auto ttl = std::to_string(ttl_seconds);
+			const std::string_view keys[]{ key };
+			std::vector<std::string_view> args{ command, ttl };
+			args.insert(args.end(), values.begin(), values.end());
+			return redis.eval<Result>(script, std::begin(keys), std::end(keys), args.begin(), args.end());
+		}
+	} // namespace
+
 	RedisClient::RedisClient(const std::string& address, const int& port, const TLSOptions& tls_options, const int& db_index)
 		: connector_(std::make_shared<RedisConnector>(address, port, tls_options, db_index))
 	{
@@ -63,7 +87,7 @@ namespace Redis
 
 	auto RedisClient::prepare_write(std::string_view operation, long ttl_seconds) -> std::expected<void, std::string>
 	{
-		// Redis stores absolute millisecond deadlines. A failed EXPIRE does not roll back earlier commands in EXEC.
+		// Redis stores absolute millisecond deadlines. Validate the interval before issuing any write.
 		if (ttl_seconds > 0)
 		{
 			using namespace std::chrono;
@@ -148,36 +172,19 @@ namespace Redis
 			return std::unexpected(ready.error());
 		}
 
-		auto transaction = connector_->get_transaction();
-		if (transaction == nullptr)
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
 		{
 			return std::unexpected("failed to get redis connection.");
 		}
 
 		try
 		{
-			transaction->lpush(key, values.begin(), values.end());
 			if (ttl_seconds > 0)
 			{
-				transaction->expire(key, ttl_seconds);
+				return write_with_ttl<long long>(*redis, key, "LPUSH", values, ttl_seconds);
 			}
-			auto results = transaction->exec();
-
-			auto list_length = results.get<long long>(0);
-			if (list_length < 0)
-			{
-				return std::unexpected(std::format("failed to lpush value {}", key));
-			}
-
-			if (ttl_seconds > 0)
-			{
-				if (!results.get<bool>(1))
-				{
-					return std::unexpected(std::format("failed to set TTL for {}", key));
-				}
-			}
-
-			return list_length;
+			return redis->lpush(key, values.begin(), values.end());
 		}
 		catch (const sw::redis::Error& err)
 		{
@@ -195,36 +202,19 @@ namespace Redis
 			return std::unexpected(ready.error());
 		}
 
-		auto transaction = connector_->get_transaction();
-		if (transaction == nullptr)
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
 		{
 			return std::unexpected("failed to get redis connection.");
 		}
 
 		try
 		{
-			transaction->rpush(key, values.begin(), values.end());
 			if (ttl_seconds > 0)
 			{
-				transaction->expire(key, ttl_seconds);
+				return write_with_ttl<long long>(*redis, key, "RPUSH", values, ttl_seconds);
 			}
-			auto results = transaction->exec();
-
-			auto list_length = results.get<long long>(0);
-			if (list_length < 0)
-			{
-				return std::unexpected(std::format("failed to rpush value {}", key));
-			}
-
-			if (ttl_seconds > 0)
-			{
-				if (!results.get<bool>(1))
-				{
-					return std::unexpected(std::format("failed to set TTL for {}", key));
-				}
-			}
-
-			return list_length;
+			return redis->rpush(key, values.begin(), values.end());
 		}
 		catch (const sw::redis::Error& err)
 		{
@@ -364,36 +354,27 @@ namespace Redis
 			return std::unexpected(ready.error());
 		}
 
-		auto transaction = connector_->get_transaction();
-		if (transaction == nullptr)
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
 		{
 			return std::unexpected("failed to get redis connection.");
 		}
 
 		try
 		{
-			transaction->zadd(key, members.begin(), members.end());
-			if (ttl_seconds > 0)
+			if (ttl_seconds <= 0)
 			{
-				transaction->expire(key, ttl_seconds);
-			}
-			auto results = transaction->exec();
-
-			auto added = results.get<long long>(0);
-			if (added < 0)
-			{
-				return std::unexpected(std::format("failed to zadd value {}", key));
+				return redis->zadd(key, members.begin(), members.end());
 			}
 
-			if (ttl_seconds > 0)
+			std::vector<std::string> args;
+			args.reserve(2 * members.size());
+			for (const auto& [member, score] : members)
 			{
-				if (!results.get<bool>(1))
-				{
-					return std::unexpected(std::format("failed to set TTL for {}", key));
-				}
+				args.push_back(std::format("{}", score));
+				args.push_back(member);
 			}
-
-			return added;
+			return write_with_ttl<long long>(*redis, key, "ZADD", args, ttl_seconds);
 		}
 		catch (const sw::redis::Error& err)
 		{
@@ -613,69 +594,36 @@ namespace Redis
 			return std::unexpected(ready.error());
 		}
 
-		auto transaction = connector_->get_transaction();
-		if (transaction == nullptr)
+		auto redis = connector_->get_redis();
+		if (redis == nullptr)
 		{
 			return std::unexpected("failed to get redis connection.");
 		}
 
 		try
 		{
-			std::vector<std::pair<sw::redis::StringView, sw::redis::StringView>> field_pairs;
-			for (const auto& [key, value] : fields)
+			const auto entry_id = id.value_or("*");
+			if (ttl_seconds <= 0)
 			{
-				field_pairs.emplace_back(sw::redis::StringView(key), sw::redis::StringView(value));
+				if (maxlen > 0)
+				{
+					return redis->xadd(key, entry_id, fields.begin(), fields.end(), maxlen);
+				}
+				return redis->xadd(key, entry_id, fields.begin(), fields.end());
 			}
 
-			std::string result_id;
+			std::vector<std::string> args;
 			if (maxlen > 0)
 			{
-				if (id.has_value())
-				{
-					transaction->xadd(key, id.value(), field_pairs.begin(), field_pairs.end(), maxlen);
-				}
-				else
-				{
-					transaction->xadd(key, "*", field_pairs.begin(), field_pairs.end(), maxlen);
-				}
-
-				if (ttl_seconds > 0)
-				{
-					transaction->expire(key, ttl_seconds);
-				}
-
-				auto results = transaction->exec();
-
-				if (ttl_seconds > 0 && !results.get<bool>(1))
-				{
-					return std::unexpected("failed to set TTL.");
-				}
-
-				return results.get<std::string>(0);
+				args = { "MAXLEN", "~", std::to_string(maxlen) };
 			}
-
-			if (id.has_value())
+			args.push_back(entry_id);
+			for (const auto& [field, value] : fields)
 			{
-				transaction->xadd(key, id.value(), field_pairs.begin(), field_pairs.end());
+				args.push_back(field);
+				args.push_back(value);
 			}
-			else
-			{
-				transaction->xadd(key, "*", field_pairs.begin(), field_pairs.end());
-			}
-
-			if (ttl_seconds > 0)
-			{
-				transaction->expire(key, ttl_seconds);
-			}
-
-			auto results = transaction->exec();
-
-			if (ttl_seconds > 0 && !results.get<bool>(1))
-			{
-				return std::unexpected("failed to set TTL.");
-			}
-
-			return results.get<std::string>(0);
+			return write_with_ttl<std::string>(*redis, key, "XADD", args, ttl_seconds);
 		}
 		catch (const sw::redis::Error& err)
 		{

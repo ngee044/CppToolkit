@@ -161,58 +161,58 @@ namespace Utilities
 			return std::unexpected(search_files.error());
 		}
 
-		File target_file;
-		auto open_result2 = target_file.open(target_path, std::ios::out | std::ios::binary | std::ios::trunc);
-		if (!open_result2)
+		std::error_code error;
+		const bool existing = std::filesystem::exists(target_path, error);
+		if (error)
 		{
-			return std::unexpected(open_result2.error());
+			return std::unexpected(error.message());
 		}
-
-		for (const auto& search_file : search_files.value())
+		const auto write_archive = [&](File& target_file) -> std::expected<void, std::string>
 		{
-			File source;
-			auto open_result = source.open(search_file, std::ios::in | std::ios::binary);
-			if (!open_result)
+			for (const auto& search_file : search_files.value())
 			{
-				return std::unexpected(open_result.error());
-			}
+				if (existing && (std::filesystem::equivalent(search_file, target_path, error) || error))
+				{
+					return std::unexpected("archive destination overlaps an input file or could not be checked");
+				}
+				File source;
+				auto open_result = source.open(search_file, std::ios::in | std::ios::binary);
+				if (!open_result)
+				{
+					return std::unexpected(open_result.error());
+				}
 
-			auto read_data = source.read_bytes();
-			if (!read_data)
-			{
+				auto read_data = source.read_bytes();
+				if (!read_data)
+				{
+					source.close();
+					return std::unexpected(read_data.error());
+				}
 				source.close();
-				return std::unexpected(read_data.error());
+
+				std::vector<uint8_t> source_data;
+				std::filesystem::path new_path(search_file);
+				Combiner::append(source_data, Converter::to_array(new_path.lexically_relative(source_path).string()));
+				Combiner::append(source_data, read_data.value());
+				std::reverse(source_data.begin(), source_data.end());
+
+				const size_t size = source_data.size();
+
+				auto write_result = target_file.write_bytes(reinterpret_cast<const uint8_t*>(&size), sizeof(size));
+				if (!write_result)
+				{
+					return std::unexpected(write_result.error());
+				}
+
+				auto write_result2 = target_file.write_bytes(source_data);
+				if (!write_result2)
+				{
+					return std::unexpected(write_result2.error());
+				}
 			}
-			source.close();
-
-			std::vector<uint8_t> source_data;
-			std::filesystem::path new_path(search_file);
-			Combiner::append(source_data, Converter::to_array(new_path.lexically_relative(source_path).string()));
-			Combiner::append(source_data, read_data.value());
-			std::reverse(source_data.begin(), source_data.end());
-
-			size_t temp;
-			const int32_t size = sizeof(size_t);
-			temp = source_data.size();
-
-			auto write_result = target_file.write_bytes((uint8_t*)&temp, size);
-			if (!write_result)
-			{
-				target_file.close();
-				return std::unexpected(write_result.error());
-			}
-
-			auto write_result2 = target_file.write_bytes(source_data);
-			if (!write_result2)
-			{
-				target_file.close();
-				return std::unexpected(write_result2.error());
-			}
-		}
-
-		target_file.close();
-
-		return {};
+			return {};
+		};
+		return File::replace(target_path, write_archive);
 	}
 
 	auto Folder::decompression(const std::string& target_path, const std::string& source_path, uint16_t block_bytes) -> std::expected<void, std::string>
@@ -251,7 +251,8 @@ namespace Utilities
 			}
 
 			size_t sub_index = 0;
-			const auto file_path = Converter::to_string(Combiner::divide(parsed_data, sub_index));
+			const auto name_bytes = Combiner::divide(parsed_data, sub_index);
+			const std::string file_path(name_bytes.begin(), name_bytes.end());
 			const auto data_offset = sub_index;
 			auto file_data = Combiner::divide(parsed_data, sub_index);
 			if (sub_index == data_offset || sub_index != parsed_data.size())
@@ -284,20 +285,19 @@ namespace Utilities
 				}
 			}
 
-			File new_file;
-			auto open_result2 = new_file.open(new_path.string(), std::ios::out | std::ios::binary | std::ios::trunc);
-			if (!open_result2)
+			if (std::filesystem::exists(new_path, error) && std::filesystem::equivalent(new_path, source_path, error))
 			{
-				return std::unexpected(open_result2.error());
+				return std::unexpected("archive entry would overwrite its source archive");
 			}
-
-			auto write_result = new_file.write_bytes(file_data);
-			if (!write_result)
+			if (error)
 			{
-				new_file.close();
-				return std::unexpected(write_result.error());
+				return std::unexpected(error.message());
 			}
-			new_file.close();
+			auto written = File::replace(new_path.string(), [&file_data](File& output) { return output.write_bytes(file_data); });
+			if (!written)
+			{
+				return written;
+			}
 		}
 
 		return {};

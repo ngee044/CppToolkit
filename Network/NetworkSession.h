@@ -101,10 +101,7 @@ namespace Network
 		uint32_t heartbeat_interval_sec_;
 		std::shared_ptr<boost::asio::steady_timer> heartbeat_timer_;
 
-		// Heartbeat monitoring
-		// steady_clock time of last pong, stored as nanoseconds since the clock epoch
-		// so it can be read/written atomically across the io_context and worker threads
-		std::atomic<int64_t> last_pong_at_{ 0 };
+		std::atomic<uint64_t> unanswered_pings_{ 0 };
 		uint32_t max_missed_heartbeats_ = 3; // expire after N missed intervals
 
 		std::function<std::expected<void, std::string>(const std::vector<uint8_t>&)> received_connection_callback_;

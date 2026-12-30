@@ -4,8 +4,6 @@
 
 #include <format>
 
-#include <regex>
-#include <sstream>
 #include <charconv>
 #include <memory>
 
@@ -38,11 +36,24 @@ namespace Database
 		return *this;
 	}
 
-	auto PostgresDB::execute_query(const std::string& sql_query) -> std::expected<void, std::string>
+	auto PostgresDB::validate_query(const std::string& sql) const -> std::expected<void, std::string>
 	{
-		if (!is_connected())
+		if (sql.contains('\0'))
+		{
+			return std::unexpected("Query contains an embedded NUL byte.");
+		}
+		if (PQstatus(connection_) != CONNECTION_OK)
 		{
 			return std::unexpected(std::format("there is no created PGconn: {}", PQerrorMessage(connection_)));
+		}
+		return {};
+	}
+
+	auto PostgresDB::execute_query(const std::string& sql_query) -> std::expected<void, std::string>
+	{
+		if (auto valid = validate_query(sql_query); !valid)
+		{
+			return std::unexpected(valid.error());
 		}
 
 		PGresult* result = PQexec(connection_, sql_query.c_str());
@@ -61,9 +72,9 @@ namespace Database
 	auto PostgresDB::execute_query_and_get_result(const std::string& sql_query)
 		-> std::expected<std::vector<std::vector<std::variant<int, double, std::string, std::vector<std::string>>>>, std::string>
 	{
-		if (!is_connected())
+		if (auto valid = validate_query(sql_query); !valid)
 		{
-			return std::unexpected(std::format("there is no created PGconn: {}", PQerrorMessage(connection_)));
+			return std::unexpected(valid.error());
 		}
 
 		std::unique_ptr<PGresult, decltype(&PQclear)> result(PQexec(connection_, sql_query.c_str()), &PQclear);
@@ -133,23 +144,23 @@ namespace Database
 
 	auto PostgresDB::execute_command(const std::string& sql) -> std::expected<void, std::string>
 	{
-        if (!is_connected())
+		if (auto valid = validate_query(sql); !valid)
 		{
-			return std::unexpected(std::format("there is no created PGconn: {}", PQerrorMessage(connection_)));
+			return std::unexpected(valid.error());
 		}
 
-        PGresult* postgre_result = PQexec(connection_, sql.c_str());
-        if (PQresultStatus(postgre_result) != PGRES_COMMAND_OK)
-        {
-            auto error_message = PQerrorMessage(connection_);
+		PGresult* postgre_result = PQexec(connection_, sql.c_str());
+		if (PQresultStatus(postgre_result) != PGRES_COMMAND_OK)
+		{
+			auto error_message = PQerrorMessage(connection_);
 			std::string error = std::format("Error executing command: {}", error_message);
 			Logger::handle().write(LogTypes::Error, error);
-            PQclear(postgre_result);
-            return std::unexpected(error);
-        }
+			PQclear(postgre_result);
+			return std::unexpected(error);
+		}
 
-        PQclear(postgre_result);
-        return {};
+		PQclear(postgre_result);
+		return {};
 	}
 
 	auto PostgresDB::escape_string(const std::string input) -> std::string
@@ -158,40 +169,65 @@ namespace Database
 		{
 			return input;
 		}
-        std::vector<char> buffer(input.size() * 2 + 1);
-        int error = 0;
-        size_t len = PQescapeStringConn(connection_, buffer.data(), input.c_str(), input.size(), &error);
+		std::vector<char> buffer(input.size() * 2 + 1);
+		int error = 0;
+		size_t len = PQescapeStringConn(connection_, buffer.data(), input.c_str(), input.size(), &error);
 
-        std::string escaped(buffer.data(), len);
+		std::string escaped(buffer.data(), len);
 
-        if (error != 0)
-        {
-			Logger::handle().write(LogTypes::Error, std::format("Error escaping string: {}", PQerrorMessage(connection_)) );
-        }
+		if (error != 0)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("Error escaping string: {}", PQerrorMessage(connection_)));
+		}
 
-        return escaped;
+		return escaped;
 	}
 
 	auto PostgresDB::parse_postgres_array(const std::string& array_string) const -> std::vector<std::string>
 	{
 		std::vector<std::string> elements;
-		std::regex array_element_regex(R"(\{([^}]*)\})");
-		std::smatch matches;
-
-		if (std::regex_search(array_string, matches, array_element_regex) && matches.size() > 1)
+		const auto start = array_string.find('{');
+		if (start == std::string::npos || !array_string.ends_with('}'))
 		{
-			std::string elements_string = matches[1].str();
-			std::istringstream istringstream(elements_string);
-			std::string element;
-
-			while (std::getline(istringstream, element, ','))
-			{
-				element.erase(0, element.find_first_not_of(' '));
-				element.erase(element.find_last_not_of(' ') + 1);
-				elements.push_back(element);
-			}
+			return elements;
 		}
 
+		// PostgreSQL quotes empty elements and escapes quotes and backslashes inside them.
+		std::string element;
+		bool quoted = false;
+		bool was_quoted = false;
+		for (size_t i = start + 1; i < array_string.size(); ++i)
+		{
+			const char ch = array_string[i];
+			if (!quoted && (ch == ',' || ch == '}' || ch == '{'))
+			{
+				if (was_quoted || !element.empty())
+				{
+					if (!was_quoted && element == "NULL")
+					{
+						element.clear();
+					}
+					elements.push_back(std::move(element));
+					element.clear();
+					was_quoted = false;
+				}
+				continue;
+			}
+
+			if (ch == '"')
+			{
+				was_quoted = true;
+				quoted = !quoted;
+			}
+			else if (ch == '\\' && i + 1 < array_string.size())
+			{
+				element += array_string[++i];
+			}
+			else
+			{
+				element += ch;
+			}
+		}
 		return elements;
 	}
-}
+} // namespace Database

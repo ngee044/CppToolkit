@@ -3,7 +3,6 @@
 #include "Job.h"
 #include "File.h"
 #include "Logger.h"
-#include "Combiner.h"
 #include "Converter.h"
 #include "ConnectionJob.h"
 #include "ThreadWorker.h"
@@ -445,35 +444,7 @@ namespace Network
 		return {};
 	}
 
-	auto NetworkClient::received_binary(const std::vector<uint8_t>& data) -> std::expected<void, std::string>
-	{
-		if (condition() != ConnectConditions::Confirmed)
-		{
-			condition(ConnectConditions::Expired);
-
-			return std::unexpected("cannot handle binary message until receiving confirm message related to connection.");
-		}
-
-		if (data.empty())
-		{
-			return std::unexpected("cannot handle empty message.");
-		}
-
-		size_t index = 0;
-		auto message = Converter::to_string(Combiner::divide(data, index));
-		auto binary = Combiner::divide(data, index);
-		if (binary.empty())
-		{
-			return std::unexpected("cannot handle empty binary message.");
-		}
-
-		if (received_binary_callback_ == nullptr)
-		{
-			return std::unexpected("there is no callback to handle binary data");
-		}
-
-		return received_binary_callback_(message, binary);
-	}
+	auto NetworkClient::received_binary(const std::vector<uint8_t>& data) -> std::expected<void, std::string> { return handle_binary(data, received_binary_callback_); }
 
 	auto NetworkClient::received_message(const std::vector<uint8_t>& data) -> std::expected<void, std::string>
 	{

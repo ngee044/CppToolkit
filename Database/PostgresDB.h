@@ -21,14 +21,15 @@ namespace Database
 			-> std::expected<std::vector<std::vector<std::variant<int, double, std::string, std::vector<std::string>>>>, std::string> override;
 
 		auto execute_command(const std::string& sql) -> std::expected<void, std::string>;
-		auto escape_string(const std::string input) -> std::string;	
+		auto escape_string(const std::string input) -> std::string;
 
 		auto handler() -> PGconn* { return connection_; }
+
 	protected:
 		auto parse_postgres_array(const std::string& array_string) const -> std::vector<std::string>;
 
 	private:
-		auto is_connected() const -> bool { return PQstatus(connection_) == CONNECTION_OK; }
+		auto validate_query(const std::string& sql) const -> std::expected<void, std::string>;
 
 		PGconn* connection_;
 	};

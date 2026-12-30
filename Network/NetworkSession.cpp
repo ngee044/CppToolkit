@@ -3,7 +3,6 @@
 #include "Job.h"
 #include "File.h"
 #include "Logger.h"
-#include "Combiner.h"
 #include "Converter.h"
 #include "Generator.h"
 #include "Encryptor.h"
@@ -51,7 +50,7 @@ namespace Network
 		, file_manager_(std::make_unique<FileManager>())
 		, stopped_(false)
 		, heartbeat_enabled_(heartbeat_enabled)
-		, heartbeat_interval_sec_(heartbeat_interval_sec)
+		, heartbeat_interval_sec_(heartbeat_interval_sec == 0 ? 1 : heartbeat_interval_sec)
 	{
 		id("unauthorized_client");
 		sub_id(Generator::guid());
@@ -316,33 +315,16 @@ namespace Network
 
 	auto NetworkSession::received_binary(const std::vector<uint8_t>& data) -> std::expected<void, std::string>
 	{
-		if (condition() != ConnectConditions::Confirmed)
-		{
-			condition(ConnectConditions::Expired);
-
-			return std::unexpected("cannot handle binary message until receiving confirm message related to connection.");
-		}
-
-		if (data.empty())
-		{
-			return std::unexpected("cannot handle empty message.");
-		}
-
-		size_t index = 0;
-		auto message = Converter::to_string(Combiner::divide(data, index));
-		auto binary = Combiner::divide(data, index);
-		if (binary.empty())
-		{
-			return std::unexpected("cannot handle empty binary message.");
-		}
-
-		if (received_binary_callback_ == nullptr)
-		{
-			Logger::handle().write(LogTypes::Warning, std::format("no binary-callback on [{}:{}] state:{}", id(), sub_id(), to_string(state())));
-			return std::unexpected("there is no callback to handle binary data");
-		}
-
-		return received_binary_callback_(id(), sub_id(), message, binary);
+		return handle_binary(data,
+							 [this](const std::string& message, const std::vector<uint8_t>& binary) -> std::expected<void, std::string>
+							 {
+								 if (!received_binary_callback_)
+								 {
+									 Logger::handle().write(LogTypes::Warning, std::format("no binary-callback on [{}:{}] state:{}", id(), sub_id(), to_string(state())));
+									 return std::unexpected("there is no callback to handle binary data");
+								 }
+								 return received_binary_callback_(id(), sub_id(), message, binary);
+							 });
 	}
 
 	auto NetworkSession::received_data(DataModes mode, const std::vector<uint8_t>& data) -> std::expected<void, std::string>
@@ -370,12 +352,6 @@ namespace Network
 			return std::unexpected("cannot handle empty message.");
 		}
 
-		if (received_message_callback_ == nullptr)
-		{
-			Logger::handle().write(LogTypes::Warning, std::format("no message-callback on [{}:{}] state:{}", id(), sub_id(), to_string(state())));
-			return std::unexpected("there is no callback to handle message data");
-		}
-
 		auto msg = Converter::to_string(data);
 		// Heartbeat handling
 		if (msg.rfind(k_heartbeat_ping, 0) == 0)
@@ -388,8 +364,14 @@ namespace Network
 		if (msg.rfind(k_heartbeat_pong, 0) == 0)
 		{
 			Logger::handle().write(LogTypes::Debug, std::format("received heartbeat:pong from [{}:{}]", id(), sub_id()));
-			last_pong_at_.store(std::chrono::steady_clock::now().time_since_epoch().count());
+			unanswered_pings_ = 0;
 			return {};
+		}
+
+		if (received_message_callback_ == nullptr)
+		{
+			Logger::handle().write(LogTypes::Warning, std::format("no message-callback on [{}:{}] state:{}", id(), sub_id(), to_string(state())));
+			return std::unexpected("there is no callback to handle message data");
 		}
 
 		return received_message_callback_(id(), sub_id(), msg);
@@ -469,7 +451,7 @@ namespace Network
 			}
 			if (heartbeat_enabled_)
 			{
-				last_pong_at_.store(std::chrono::steady_clock::now().time_since_epoch().count());
+				unanswered_pings_ = 0;
 				start_heartbeat();
 			}
 		}
@@ -494,6 +476,17 @@ namespace Network
 	{
 		try
 		{
+			// Count before enqueueing so a fast pong cannot be overwritten by the sender.
+			++unanswered_pings_;
+			if (auto sent = send_message(k_heartbeat_ping); !sent)
+			{
+				Logger::handle().write(LogTypes::Warning, sent.error());
+			}
+			else
+			{
+				Logger::handle().write(LogTypes::Debug, std::format("send heartbeat:ping to [{}:{}]", id(), sub_id()));
+			}
+
 			auto s = strand();
 			auto sock = socket();
 			std::scoped_lock lock(mutex_);
@@ -524,22 +517,15 @@ namespace Network
 					{
 						return;
 					}
-					// Check missed heartbeats
-					auto now = std::chrono::steady_clock::now();
-					std::chrono::steady_clock::time_point last_pong{ std::chrono::steady_clock::duration(self->last_pong_at_.load()) };
-					auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_pong).count();
-					if (elapsed >= static_cast<long long>(self->heartbeat_interval_sec_) * self->max_missed_heartbeats_)
+					const auto missed = self->unanswered_pings_.load();
+					if (missed >= self->max_missed_heartbeats_)
 					{
-						Utilities::Logger::handle().write(Utilities::LogTypes::Error,
-														  std::format("heartbeat timeout on [{}:{}], elapsed {}s >= {}s; expiring", self->id(), self->sub_id(), elapsed,
-																	  static_cast<long long>(self->heartbeat_interval_sec_) * self->max_missed_heartbeats_));
+						Logger::handle().write(LogTypes::Error,
+											   std::format("heartbeat timeout on [{}:{}], {} missed heartbeat intervals", self->id(), self->sub_id(), missed));
 						self->condition(ConnectConditions::Expired);
 						return;
 					}
 
-					Utilities::Logger::handle().write(Utilities::LogTypes::Debug, std::format("send heartbeat:ping to [{}:{}]", self->id(), self->sub_id()));
-					self->send_message(k_heartbeat_ping);
-					// reschedule
 					self->start_heartbeat();
 				});
 		}

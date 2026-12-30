@@ -10,9 +10,7 @@ using namespace Utilities;
 
 namespace Network
 {
-	ReceivingJob::ReceivingJob(const std::vector<uint8_t>& data,
-							   const std::function<std::expected<void, std::string>(
-								   DataModes, const std::vector<uint8_t>&)>& callback)
+	ReceivingJob::ReceivingJob(const std::vector<uint8_t>& data, const std::function<std::expected<void, std::string>(DataModes, const std::vector<uint8_t>&)>& callback)
 		: Job(JobPriorities::High, data, "ReceivingJob"), receiving_callback_(callback)
 	{
 	}
@@ -45,6 +43,10 @@ namespace Network
 		if (array_data.empty())
 		{
 			return std::unexpected("cannot complete ReceivingJob with empty data");
+		}
+		if (index != data.size())
+		{
+			return std::unexpected("unexpected trailing frame data");
 		}
 
 		return receiving_callback_(mode, array_data);

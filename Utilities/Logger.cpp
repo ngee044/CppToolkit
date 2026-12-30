@@ -372,26 +372,22 @@ namespace Utilities
 			return removed_lines;
 		}
 
-		File file;
+		std::error_code error;
+		const auto status = std::filesystem::symlink_status(target_path, error);
 		std::deque<std::string> read_lines;
-		auto open_result = file.open(target_path, std::ios::in, locale_);
-		if (open_result)
+		if (status.type() != std::filesystem::file_type::not_found)
 		{
+			File file;
+			if (!std::filesystem::is_regular_file(status) || !file.open(target_path, std::ios::in, locale_))
+			{
+				return removed_lines;
+			}
 			auto file_lines = file.read_lines();
-			file.close();
 			if (!file_lines)
 			{
 				return removed_lines;
 			}
 			read_lines = std::move(*file_lines);
-		}
-		else
-		{
-			std::error_code error;
-			if (std::filesystem::symlink_status(target_path, error).type() != std::filesystem::file_type::not_found)
-			{
-				return removed_lines;
-			}
 		}
 
 		for (const auto& message : messages)
@@ -407,9 +403,10 @@ namespace Utilities
 			read_lines.push_back(message);
 		}
 
-		file.open(target_path, std::ios::out | std::ios::trunc, locale_);
-		file.write_lines(read_lines);
-		file.close();
+		if (!File::replace(target_path, [&read_lines](File& output) { return output.write_lines(read_lines); }, std::ios::out, locale_))
+		{
+			return {};
+		}
 
 		return removed_lines;
 	}

@@ -183,6 +183,10 @@ namespace Network
 		for (size_t index = 0; index < count; ++index)
 		{
 			const auto& [file_path, message] = file_informations[index];
+			if (file_path.contains('\0'))
+			{
+				return std::unexpected("file path contains an embedded NUL byte");
+			}
 			if (message.size() >= MAX_FRAME_SIZE)
 			{
 				return std::unexpected("file message exceeds the size limit");
@@ -277,6 +281,31 @@ namespace Network
 		temp_file.close();
 
 		return temp_file_path;
+	}
+
+	auto DataHandler::handle_binary(const std::vector<uint8_t>& data,
+									const std::function<std::expected<void, std::string>(const std::string&, const std::vector<uint8_t>&)>& callback)
+		-> std::expected<void, std::string>
+	{
+		if (condition() != ConnectConditions::Confirmed)
+		{
+			condition(ConnectConditions::Expired);
+			return std::unexpected("cannot handle binary before connection confirmation");
+		}
+
+		size_t offset = 0;
+		auto message = Combiner::divide(data, offset);
+		const auto body_offset = offset;
+		auto binary = Combiner::divide(data, offset);
+		if (body_offset == 0 || offset == body_offset || offset != data.size())
+		{
+			return std::unexpected("invalid binary message fields");
+		}
+		if (!callback)
+		{
+			return std::unexpected("there is no callback to handle binary data");
+		}
+		return callback(Converter::to_string(message), binary);
 	}
 
 	auto DataHandler::handle_file(const std::vector<uint8_t>& data,

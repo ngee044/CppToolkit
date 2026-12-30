@@ -33,7 +33,7 @@ Utilities  (Logger, Converter, File/Folder, Compressor, ArgumentParser, FolderWa
             ├── Network    (async TCP server/client via Boost.Asio + strand pattern)
             ├── Database   (PostgreSQL via libpq, DatabaseInterface abstraction)
             ├── Redis      (redis-plus-plus wrapper with TLS/connection pooling)
-            ├── RabbitMQ   (AMQP producer/consumer with multi-channel support)
+            ├── RabbitMQ   (AMQP producer/consumer, one channel per WorkQueueConsume instance with multiple queue subscriptions)
             ├── Kafka      (modern-cpp-kafka producer/consumer)
             └── AWSService (optional S3 and SQS clients)
 ```

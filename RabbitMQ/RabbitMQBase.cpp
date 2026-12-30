@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <format>
+#include <set>
 
 #ifdef _WIN32
 #include "winsock.h"
@@ -523,8 +524,8 @@ namespace RabbitMQ
 #if RABBITMQ_SSL_AVAILABLE
 	auto RabbitMQBase::basic_ssl_setup(amqp_socket_t* socket) -> std::expected<void, std::string>
 	{
-		amqp_ssl_socket_set_verify_peer(socket, 0);
-		amqp_ssl_socket_set_verify_hostname(socket, 0);
+		amqp_ssl_socket_set_verify_peer(socket, ssl_options_.verify_peer() ? 1 : 0);
+		amqp_ssl_socket_set_verify_hostname(socket, ssl_options_.verify_hostname() ? 1 : 0);
 
 		int status = AMQP_STATUS_OK;
 		if (!ssl_options_.ca_cert().empty())
@@ -543,9 +544,6 @@ namespace RabbitMQ
 					return std::unexpected(std::format("setting SSL engine failed: {}", status_message(static_cast<amqp_status_enum_>(status))));
 				}
 			}
-
-			amqp_ssl_socket_set_verify_peer(socket, ssl_options_.verify_peer() ? 1 : 0);
-			amqp_ssl_socket_set_verify_hostname(socket, ssl_options_.verify_hostname() ? 1 : 0);
 		}
 
 		if (!ssl_options_.client_cert().empty() && !ssl_options_.client_key().empty())
@@ -992,21 +990,26 @@ namespace RabbitMQ
 			return restore(connected.error());
 		}
 
+		std::set<int> opened_channels;
 		for (const auto& information : previous->get_consume_informations())
 		{
-			auto opened = basic_channel_open(information.get_channel_id());
-			if (!opened)
+			const auto channel_id = information.get_channel_id();
+			if (opened_channels.insert(channel_id).second)
 			{
-				return restore(opened.error());
+				auto opened = basic_channel_open(channel_id);
+				if (!opened)
+				{
+					return restore(opened.error());
+				}
+
+				auto declared = redeclare_channel();
+				if (!declared)
+				{
+					return restore(declared.error());
+				}
 			}
 
-			auto declared = redeclare_channel();
-			if (!declared)
-			{
-				return restore(declared.error());
-			}
-
-			auto registered = basic_register_consume(information.get_channel_id(), information.get_queue_name(), information.get_callback());
+			auto registered = basic_register_consume(channel_id, information.get_queue_name(), information.get_callback());
 			if (!registered)
 			{
 				return restore(registered.error());

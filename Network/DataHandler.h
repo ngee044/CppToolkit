@@ -68,6 +68,9 @@ namespace Network
 
 	protected:
 		auto finish_handshake(ConnectConditions result) -> bool;
+		auto handle_binary(const std::vector<uint8_t>& data,
+						   const std::function<std::expected<void, std::string>(const std::string&, const std::vector<uint8_t>&)>& callback)
+			-> std::expected<void, std::string>;
 		auto handle_file(const std::vector<uint8_t>& data, FileManager& manager, const std::function<void(const std::string&, const std::vector<uint8_t>&)>& callback)
 			-> std::expected<void, std::string>;
 		auto sub_id(const std::string& new_id) -> void;
